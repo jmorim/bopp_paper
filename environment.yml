@@ -1,0 +1,30 @@
+name: baybe
+channels:
+  - bioconda
+  - conda-forge
+dependencies:
+  - python=3.12
+  - ipykernel
+  - numpy
+  - ipywidgets
+  - marimo
+  - pandas
+  - bioconductor-ropls
+  - r-devtools
+  - bioconductor-msnbase
+  - bioconductor-xcms
+  - r-readxl
+  - r-httpgd
+  - r-reticulate
+  - r-kableextra
+  - r-languageserver
+  - pytorch
+  - cpuonly
+  - baybe
+  - r-furrr
+  - bioconductor-ipo
+  - r-readr
+  - bioconductor-msbackendmetabolights
+  - r-tictoc
+  - r-webchem
+  - r-ggside
