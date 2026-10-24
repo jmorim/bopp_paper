@@ -1,0 +1,13 @@
+archive/
+data/
+lib/
+plots/
+_claude_*/
+.vscode/
+
+writing
+_mzML
+
+*.pdf
+*.png
+*.svg

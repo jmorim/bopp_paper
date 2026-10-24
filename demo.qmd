@@ -1,0 +1,3120 @@
+---
+engine: knitr
+---
+```{r}
+Sys.setenv(PYTHONNOUSERSITE='1')
+library(reticulate)
+use_condaenv(
+  'baybe',
+  conda = Sys.which('conda'),
+  required = TRUE
+)
+library(xcms)
+library(stringr)
+library(dplyr)
+library(MsExperiment)
+library(MsBackendMetaboLights)
+library(tictoc)
+library(purrr)
+library(furrr)
+library(LCMStools)
+library(colorspace)
+library(readr)
+library(httpgd)
+hgd()
+```
+load files
+```{r}
+mzml.files = dir('_mzML', pattern='.mzML', full.names = TRUE)
+pos.files = mzml.files[mzml.files |> str_detect('POS')]
+pos.files
+
+mtbls.repo = 'MTBLS13336'
+all.files = mtbls_list_files(mtbls.repo)
+study.info = read.table(paste0(mtbls_ftp_path(mtbls.repo), grep('^a_', all.files, value = TRUE)),
+    sep = '\t', header = TRUE, check.names = FALSE)
+study.info.m = study.info
+colnames(study.info.m) = make.unique(colnames(study.info.m))
+study.info.m = study.info.m |>
+  mutate(
+    polarity = str_extract(`Sample Name`, 'POS|NEG'),
+    year = str_extract(`Sample Name`, '\\_\\d+\\_') |> str_replace_all('\\_', '') |> as.numeric()
+  )
+pos.data = readMsExperiment(pos.files, 
+  sampleData = study.info.m |> filter(polarity == 'POS'))
+year.levels = sort(unique(sampleData(pos.data)$year))
+year.colors = sequential_hcl(length(year.levels), 'Viridis')
+names(year.colors) = sprintf('%02d', year.levels)
+year.colors['NA'] = '#7f7f7f'
+year.colors
+sample.colors = year.colors[str_replace_na(
+  sprintf('%02d',sort(sampleData(pos.data)$year, na.last = TRUE)))]
+sample.colors
+```
+
+build out baybe loop that optimizes snr and peak correlation
+```{r}
+pos.data
+baybe = import('baybe')
+torch = import('torch')
+baybe.parameters = import('baybe.parameters')
+baybe.constraints = import('baybe.constraints')
+baybe.searchspace = import('baybe.searchspace')
+baybe.targets = import('baybe.targets')
+baybe.objectives = import('baybe.objectives')
+baybe.recommenders = import('baybe.recommenders')
+Campaign = import('baybe.campaign')
+NCP = baybe.parameters$NumericalContinuousParameter
+NDP = baybe.parameters$NumericalDiscreteParameter
+TwoPhaseMetaRecommender = baybe.recommenders$TwoPhaseMetaRecommender
+BotorchRecommender = baybe.recommenders$BotorchRecommender
+RandomRecommender = baybe.recommenders$RandomRecommender
+
+parameters = c(
+  NCP(name = 'ppm', bounds = c(1, 20)),
+  NCP(name = 'min_peakwidth', bounds = c(1, 10)),
+  NCP(name = 'max_peakwidth', bounds = c(10, 60)),
+  NCP(name = 'snthresh', bounds = c(3, 20)),
+  NCP(name = 'prefilter_scans', bounds = c(1, 10)),
+  NCP(name = 'prefilter_intensity', bounds = c(100, 1000)),
+  NCP(name = 'mzdiff', bounds = c(-0.001, 0.005)),
+  NCP(name = 'noise', bounds = c(0, 10000))
+)
+
+constraints = c(
+  baybe.constraints$ContinuousLinearConstraint(
+    parameters = c('max_peakwidth', 'min_peakwidth'),
+    operator = '>=',
+    coefficients = c(1, -1),
+    rhs = 1
+  )
+)
+
+searchspace = baybe.searchspace$SearchSpace$from_product(parameters, constraints)
+
+targets = c(
+  baybe.targets$NumericalTarget(name = 'mean_beta_cor'),
+  baybe.targets$NumericalTarget(name = 'mean_beta_snr'),
+  baybe.targets$NumericalTarget(name = 'npeaks')
+)
+
+objective = baybe.objectives$ParetoObjective(targets)
+campaign = Campaign$Campaign(
+  searchspace = searchspace,
+  objective = objective
+)
+```
+#Need to make scoring algorithm for Kumler's metrics
+Use Pareto optimization for Kumler's metrics
+```{r}
+cwp = CentWaveParam()
+peaks = findChromPeaks(pos.data, param = cwp)
+chromPeaks(peaks) |> head()
+
+# Get beta metrics
+beta.metrics <- chromPeakSummary(peaks, BetaDistributionParam())
+beta.metrics |> head()
+mean(beta.metrics[,1], na.rm=TRUE)
+beta.metrics[,1]
+beta.metrics$beta_cor
+# summary stats
+summary(beta.metrics)
+# Get npeaks
+npeaks = nrow(beta.metrics)
+npeaks
+nrow(chromPeaks(peaks))
+results = data.frame(
+  mean_beta_cor = mean(beta.metrics[,1], na.rm=TRUE),
+  mean_beta_snr = mean(beta.metrics[,2], na.rm=TRUE),
+  npeaks = nrow(chromPeaks(peaks))
+)
+results
+
+run.iteration = function(campaign, data, batch_size=4L) {
+  plan(multisession, workers = batch_size)
+  recs = campaign$recommend(batch_size = batch_size)
+  print('Running recs:')
+  print(recs)
+  results = future_map(seq_len(nrow(recs)), ~ {
+    peaks.result = findChromPeaks(
+      data,
+      param = CentWaveParam(
+        ppm = recs[.x, 'ppm'],
+        peakwidth = c(recs[.x, 'min_peakwidth'], recs[.x, 'max_peakwidth']),
+        snthresh = recs[.x, 'snthresh'],
+        prefilter = c(recs[.x, 'prefilter_scans'], recs[.x, 'prefilter_intensity']),
+        mzdiff = recs[.x, 'mzdiff'],
+        noise = recs[.x, 'noise']
+      )
+    )
+    beta.metrics = chromPeakSummary(peaks.result, BetaDistributionParam())
+    bind_cols(
+      recs[.x, ],
+      'mean_beta_cor' = mean(beta.metrics[,1], na.rm = TRUE),
+      'mean_beta_snr' = mean(beta.metrics[,2], na.rm = TRUE),
+      npeaks = nrow(chromPeaks(peaks.result))
+    )
+#    campaign$add_measurements(bind_cols(
+#      recs[.x, ],
+#      mean_beta_cor = mean(beta.metrics[,1], na.rm=TRUE),
+#      mean_beta_snr = mean(beta.metrics[,2], na.rm=TRUE),
+#      npeaks = nrow(chromPeaks(peaks.result))
+#    ))
+  }, .options = furrr_options(seed=TRUE)) |> bind_rows()
+  print('Results:')
+  print(results)
+
+  campaign$add_measurements(results)
+  list(recommendations = recs, measurements = results)
+}
+qc.data = pos.data |> filterFile(which(is.na(sampleData(pos.data)$year)))
+qc.data
+run.iteration(campaign, qc.data, batch_size = 4L)
+max.iterations = 99
+patience = 16
+tolerance = 1
+plan(sequential)
+tic()
+for (i in seq_len(max.iterations)) {
+  result = run.iteration(campaign, qc.data, batch_size = 4L)
+}
+toc()
+```
+```{r}
+writeLines(campaign$to_json(), 'campaign_results.json')
+print(campaign, end='\n'*3)
+```
+
+# Adjusting campaign
+```{r}
+plan(sequential)
+
+parameters = c(
+  NCP(name = 'ppm', bounds = c(1, 20)),
+  NCP(name = 'min_peakwidth', bounds = c(1, 10)),
+  NCP(name = 'max_peakwidth', bounds = c(5, 60)),
+  NCP(name = 'snthresh', bounds = c(3, 50)),
+  NCP(name = 'prefilter_scans', bounds = c(1, 40)),
+  NCP(name = 'prefilter_intensity', bounds = c(100, 10000)),
+  NCP(name = 'mzdiff', bounds = c(-0.001, 0.005)),
+  NCP(name = 'noise', bounds = c(0, 10000))
+)
+
+constraints = c(
+  baybe.constraints$ContinuousLinearConstraint(
+    parameters = c('max_peakwidth', 'min_peakwidth'),
+    operator = '>=',
+    coefficients = c(1, -1),
+    rhs = 1
+  )
+)
+
+searchspace = baybe.searchspace$SearchSpace$from_product(parameters, constraints)
+
+target = baybe.targets$NumericalTarget(name='PPS')
+#  baybe.targets$NumericalTarget(name = 'mean_beta_cor'),
+#  baybe.targets$NumericalTarget(name = 'mean_beta_snr'),
+#  baybe.targets$NumericalTarget(name = 'npeaks')
+
+#objective = baybe.objectives$ParetoObjective(targets)
+objective = baybe.objectives$SingleTargetObjective(target)
+campaign = Campaign$Campaign(
+  searchspace = searchspace,
+  objective = objective
+)
+
+beta.metrics |> as.data.frame() |> count(beta_cor > 0.9)
+beta.metrics |> as.data.frame() |> count(beta_cor < 0.9)
+beta.metrics |> as.data.frame() |> tally(beta_cor < 0.9)
+
+run.iteration = function(campaign, data, batch_size=4L, beta_cor_t = 0.9) {
+  recs = campaign$recommend(batch_size = batch_size)
+  print('Running recs:')
+  print(recs)
+  results = future_map(seq_len(nrow(recs)), ~ {
+    peaks.result = findChromPeaks(
+      data,
+      param = CentWaveParam(
+        ppm = recs[.x, 'ppm'],
+        peakwidth = c(recs[.x, 'min_peakwidth'], recs[.x, 'max_peakwidth']),
+        snthresh = recs[.x, 'snthresh'],
+        prefilter = c(recs[.x, 'prefilter_scans'], recs[.x, 'prefilter_intensity']),
+        mzdiff = recs[.x, 'mzdiff'],
+        noise = recs[.x, 'noise']
+      )
+    )
+    beta.metrics = chromPeakSummary(peaks.result, BetaDistributionParam())
+    peak.stats = beta.metrics |> as.data.frame() |> count(beta_cor > beta_cor_t)
+    PPS = peak.stats[2,2] / peak.stats[1,2] # good.peaks / bad.peaks
+    bind_cols(
+      recs[.x, ],
+      'PPS' = PPS
+#      'mean_beta_cor' = mean(beta.metrics[,1], na.rm = TRUE),
+#      'mean_beta_snr' = mean(beta.metrics[,2], na.rm = TRUE),
+#      npeaks = nrow(chromPeaks(peaks.result))
+    )
+#    campaign$add_measurements(bind_cols(
+#      recs[.x, ],
+#      mean_beta_cor = mean(beta.metrics[,1], na.rm=TRUE),
+#      mean_beta_snr = mean(beta.metrics[,2], na.rm=TRUE),
+#      npeaks = nrow(chromPeaks(peaks.result))
+#    ))
+  }, .options = furrr_options(seed=TRUE)) |> bind_rows()
+  print('Results:')
+  print(results)
+
+  campaign$add_measurements(results)
+  list(recommendations = recs, measurements = results)
+}
+max.iterations = 50
+plan(multisession, workers = 4)
+tic()
+for (i in seq_len(max.iterations)) {
+  result = run.iteration(campaign, qc.data, batch_size = 4L)
+}
+toc()
+
+campaign$measurements |> arrange(desc(PPS)) |> head()
+
+writeLines(campaign$to_json(), 'campaign_results_2.json')
+```
+```{r}
+plan(sequential)
+
+parameters = c(
+  NCP(name = 'ppm', bounds = c(1, 20)),
+  NCP(name = 'min_peakwidth', bounds = c(1, 10)),
+  NCP(name = 'max_peakwidth', bounds = c(5, 60)),
+  NCP(name = 'prefilter_scans', bounds = c(1, 40)),
+  NCP(name = 'prefilter_intensity', bounds = c(100, 10000)),
+  NCP(name = 'mzdiff', bounds = c(-0.001, 0.005)),
+  NCP(name = 'noise', bounds = c(0, 10000))
+)
+
+constraints = c(
+  baybe.constraints$ContinuousLinearConstraint(
+    parameters = c('max_peakwidth', 'min_peakwidth'),
+    operator = '>=',
+    coefficients = c(1, -1),
+    rhs = 1
+  )
+)
+
+searchspace = baybe.searchspace$SearchSpace$from_product(parameters, constraints)
+
+target = baybe.targets$NumericalTarget(name='PPS')
+#  baybe.targets$NumericalTarget(name = 'mean_beta_cor'),
+#  baybe.targets$NumericalTarget(name = 'mean_beta_snr'),
+#  baybe.targets$NumericalTarget(name = 'npeaks')
+
+#objective = baybe.objectives$ParetoObjective(targets)
+objective = baybe.objectives$SingleTargetObjective(target)
+campaign = Campaign$Campaign(
+  searchspace = searchspace,
+  objective = objective
+)
+
+beta.metrics |> as.data.frame() |> count(beta_cor > 0.9)
+beta.metrics |> as.data.frame() |> count(beta_cor < 0.9)
+beta.metrics |> as.data.frame() |> tally(beta_cor < 0.9)
+
+run.iteration = function(campaign, data, batch_size=4L, beta_cor_t = 0.9) {
+  recs = campaign$recommend(batch_size = batch_size)
+  print('Running recs:')
+  print(recs)
+  results = future_map(seq_len(nrow(recs)), ~ {
+    peaks.result = findChromPeaks(
+      data,
+      param = CentWaveParam(
+        ppm = recs[.x, 'ppm'],
+        peakwidth = c(recs[.x, 'min_peakwidth'], recs[.x, 'max_peakwidth']),
+        snthresh = 0,
+        prefilter = c(recs[.x, 'prefilter_scans'], recs[.x, 'prefilter_intensity']),
+        mzdiff = recs[.x, 'mzdiff'],
+        noise = recs[.x, 'noise']
+      )
+    )
+    beta.metrics = chromPeakSummary(peaks.result, BetaDistributionParam())
+    peak.stats = beta.metrics |> as.data.frame() |> count(beta_cor > beta_cor_t)
+    PPS = peak.stats[2,2] / peak.stats[1,2] # good.peaks / bad.peaks
+    bind_cols(
+      recs[.x, ],
+      'PPS' = PPS
+#      'mean_beta_cor' = mean(beta.metrics[,1], na.rm = TRUE),
+#      'mean_beta_snr' = mean(beta.metrics[,2], na.rm = TRUE),
+#      npeaks = nrow(chromPeaks(peaks.result))
+    )
+#    campaign$add_measurements(bind_cols(
+#      recs[.x, ],
+#      mean_beta_cor = mean(beta.metrics[,1], na.rm=TRUE),
+#      mean_beta_snr = mean(beta.metrics[,2], na.rm=TRUE),
+#      npeaks = nrow(chromPeaks(peaks.result))
+#    ))
+  }, .options = furrr_options(seed=TRUE)) |> bind_rows()
+  print('Results:')
+  print(results)
+
+  campaign$add_measurements(results)
+  list(recommendations = recs, measurements = results)
+}
+max.iterations = 50
+plan(multisession, workers = 4)
+tic()
+for (i in seq_len(max.iterations)) {
+  result = run.iteration(campaign, qc.data, batch_size = 4L)
+}
+toc()
+
+campaign$measurements |> arrange(desc(PPS)) |> head()
+```
+```{r}
+best.peaks = qc.data |> findChromPeaks(CentWaveParam(ppm=1, peakwidth=c(4,36), noise = 8000,
+  snthresh = 0, mzdiff = 0.004, prefilter = c(10, 9000), verboseBetaColumns=TRUE))
+
+best.peaks
+best.peaks.beta = chromPeakSummary(best.peaks, BetaDistributionParam())
+best.peaks.beta |> as.data.frame() |> count(beta_cor > 0.9)
+
+set.seed(17)
+par(mfrow = c(3,3))
+walk(sample(seq_len(nrow(chromPeaks(best.peaks))), 9), ~ {
+  peak.info = chromPeaks(best.peaks)[.x, ]
+    best.peaks |>
+    filterFile(peak.info['sample']) |>
+    filterRt(c(peak.info['rtmin'] - 30, peak.info['rtmax'] + 30)) |>
+    filterMz(c(peak.info['mzmin'], peak.info['mzmax'])) |>
+    chromatogram() |>
+    plot(main=paste0(peak.info['mz'], '-', peak.info['rt']), 
+      sub=paste0('beta_cor: ', best.peaks.beta[.x, 'beta_cor'], ' - beta_snr: ', 
+        best.peaks.beta[.x, 'beta_snr']))
+})
+
+plotRandomPeaks = function(XcmsExperiment, n.samples = 9, deltaRt = 30) {
+  init.par = par(mfrow = c(round(sqrt(n.samples)), ceiling(sqrt(n.samples))))
+  on.exit(par(init.par))
+  all.peaks = chromPeaks(XcmsExperiment)
+  rows = sample(seq_len(nrow(all.peaks)), n.samples)
+  subset = XcmsExperiment |> filterChromPeaks(rows)
+  chrom.peaks = chromPeaks(subset)
+  # Need to check if verboseBetaColumns was true in processing so don't need
+  # to recalculate
+  beta.stats = chromPeakSummary(subset, BetaDistributionParam())
+  stopifnot(all(rownames(chrom.peaks) %in% rownames(beta.stats)))
+  data.mx = cbind(chrom.peaks, beta.stats[rownames(chrom.peaks), , drop = FALSE])
+  walk(seq_len(nrow(data.mx)), ~ {
+    peak.info = data.mx[.x, ]
+    chr = suppressMessages(subset |>
+      filterFile(as.integer(peak.info['sample'])) |>
+      filterRt(c(peak.info['rtmin'] - deltaRt, peak.info['rtmax'] + deltaRt)) |>
+      filterMz(c(peak.info['mzmin'], peak.info['mzmax'])) |>
+      chromatogram()
+    )
+    chr.peak = suppressMessages(subset |>
+      filterFile(as.integer(peak.info['sample'])) |>
+      filterRt(c(peak.info['rtmin'], peak.info['rtmax'])) |>
+      filterMz(c(peak.info['mzmin'], peak.info['mzmax'])) |>
+      chromatogram()
+    )
+    n.scans = sum(intensity(chr.peak[[1]]) > 0, na.rm = TRUE)
+    plot(
+      chr,
+      main=paste0(round(peak.info['mz'], 4), ' m/z - ', round(peak.info['rt'], 1), ' s'),
+      sub=paste0('beta_cor: ', round(peak.info['beta_cor'], 4), ' - beta_snr: ',
+        round(peak.info['beta_snr'], 2), ', ', n.scans, ' scans')
+      )
+    }
+  )
+  return(data.mx)
+}
+
+plotRandomPeaks(best.peaks, n.samples = 9)
+
+# Interactive plot that shows chromPeakChromatogram and points on
+# beta_log10(snr) and beta_cor
+library(plotly)
+betaPlot = function(XcmsExperiment, n.samples = 9) {
+  # Tunables: promote to arguments if they need to vary per call
+  deltaRt = 30       # s of baseline drawn either side of the peak
+  inset.w = 0.19     # inset width as a fraction of the plot area
+  inset.h = 0.16     # inset height as a fraction of the plot area
+  gap = 0.02         # space left between a point and its inset
+
+  # One accent for peak signal, neutral ink for everything structural
+  surface = '#fcfcfb'
+  panel = '#f2f1ed'
+  ink = '#0b0b0b'
+  ink.muted = '#52514e'
+  grid.col = '#dedcd7'
+  leader.col = '#a8a69f'
+  accent = '#2a78d6'
+  accent.fill = 'rgba(42, 120, 214, 0.18)'
+  baseline = '#a3a29b'
+
+  all.peaks = chromPeaks(XcmsExperiment)
+  n.samples = min(n.samples, nrow(all.peaks))
+  rows = sample(seq_len(nrow(all.peaks)), n.samples)
+  subset = XcmsExperiment |> filterChromPeaks(rows)
+  chrom.peaks = chromPeaks(subset)
+  beta.stats = chromPeakSummary(subset, BetaDistributionParam())
+  stopifnot(all(rownames(chrom.peaks) %in% rownames(beta.stats)))
+  data.mx = cbind(chrom.peaks, beta.stats[rownames(chrom.peaks), , drop = FALSE])
+
+  # Peaks with fewer than 5 non-zero scans get no beta metrics, so they have no
+  # coordinates to sit on
+  keep = !is.na(data.mx[, 'beta_cor']) & !is.na(data.mx[, 'beta_snr'])
+  if (any(!keep))
+    message(sum(!keep), ' of ', nrow(data.mx), ' sampled peaks have no beta ',
+      'metrics and are not plotted')
+  plot.mx = data.mx[keep, , drop = FALSE]
+  if (!nrow(plot.mx)) stop('None of the sampled peaks have beta metrics')
+  peak.names = rownames(plot.mx)
+  # Shrink the insets once there are enough of them to crowd the canvas
+  inset.scale = min(1, sqrt(0.4 / (nrow(plot.mx) * inset.w * inset.h)))
+  inset.w = inset.w * inset.scale
+  inset.h = inset.h * inset.scale
+
+  eics = suppressMessages(subset |>
+    chromPeakChromatograms(peaks = peak.names, expandRt = deltaRt,
+      progressbar = FALSE)
+  )
+  eic.data = map(peak.names, ~ {
+    chr = eics[[match(.x, rownames(eics))]]
+    int = intensity(chr)
+    int[is.na(int)] = 0
+    data.frame(rt = rtime(chr), intensity = int)
+  })
+  n.scans = map2_dbl(eic.data, seq_len(nrow(plot.mx)), ~ sum(
+    .x$rt >= plot.mx[.y, 'rtmin'] & .x$rt <= plot.mx[.y, 'rtmax'] &
+      .x$intensity > 0))
+
+  # Fixed axis ranges so data coordinates can be mapped onto paper coordinates,
+  # which is what an inset domain is expressed in
+  padRange = function(v, pad = 0.12) {
+    r = range(v, na.rm = TRUE)
+    if (diff(r) == 0) r = r + c(-1, 1) * max(abs(r[1]) * 0.1, 0.1)
+    r + c(-1, 1) * diff(r) * pad
+  }
+  x.rng = padRange(plot.mx[, 'beta_cor'])
+  y.rng = padRange(plot.mx[, 'beta_snr'])
+  px = (plot.mx[, 'beta_cor'] - x.rng[1]) / diff(x.rng)
+  py = (plot.mx[, 'beta_snr'] - y.rng[1]) / diff(y.rng)
+
+  # Place each inset near its point: score 8 directions at 2 distances and keep
+  # the cheapest, where cost is area shared with already-placed insets, markers
+  # buried underneath, and how far the inset sits from its own point
+  clamp = function(v, lo, hi) min(max(v, lo), hi)
+  boxOverlap = function(a, b) {
+    max(0, min(a[2], b[2]) - max(a[1], b[1])) *
+      max(0, min(a[4], b[4]) - max(a[3], b[3]))
+  }
+  offsets = list(c(1, 1), c(-1, 1), c(1, -1), c(-1, -1),
+    c(1, 0), c(-1, 0), c(0, 1), c(0, -1))
+  reaches = c(1, 2.2)
+  candidates = map2(rep(offsets, length(reaches)),
+    rep(reaches, each = length(offsets)), ~ list(d = .x, reach = .y))
+  boxes = vector('list', length(peak.names))
+  for (i in seq_along(peak.names)) {
+    placed = compact(boxes)
+    scored = map(candidates, ~ {
+      d = .x$d; reach = .x$reach
+      cx = clamp(px[i] + d[1] * (inset.w / 2 + gap) * reach,
+        inset.w / 2, 1 - inset.w / 2)
+      cy = clamp(py[i] + d[2] * (inset.h / 2 + gap) * reach,
+        inset.h / 2, 1 - inset.h / 2)
+      box = c(cx - inset.w / 2, cx + inset.w / 2,
+        cy - inset.h / 2, cy + inset.h / 2)
+      cost = 50 * sum(map_dbl(placed, ~ boxOverlap(box, .x))) +
+        2 * sum(px > box[1] & px < box[2] & py > box[3] & py < box[4]) +
+        0.05 * reach
+      list(box = box, cost = cost)
+    })
+    boxes[[i]] = scored[[which.min(map_dbl(scored, 'cost'))]]$box
+  }
+
+  # Frames are emitted as one group and leaders as another: within the shapes
+  # array a later shape paints over an earlier one, so grouping this way stops
+  # one inset's frame from chopping the line that points into another
+  frames = list()
+  leaders = list()
+  annotations = list()
+  for (i in seq_along(peak.names)) {
+    box = boxes[[i]]
+    frames = append(frames, list(
+      list(type = 'rect', xref = 'paper', yref = 'paper', layer = 'below',
+        x0 = box[1], x1 = box[2], y0 = box[3], y1 = box[4],
+        fillcolor = panel, line = list(color = grid.col, width = 1))
+    ))
+    # Leader stops on the inset frame closest to the marker
+    leaders = append(leaders, list(
+      list(type = 'line', xref = 'paper', yref = 'paper', layer = 'below',
+        x0 = px[i], y0 = py[i],
+        x1 = clamp(px[i], box[1], box[2]), y1 = clamp(py[i], box[3], box[4]),
+        line = list(color = leader.col, width = 1, dash = 'dot'))
+    ))
+    annotations = append(annotations, list(
+      list(xref = 'paper', yref = 'paper', x = box[1] + 0.004, y = box[4] + 0.005,
+        xanchor = 'left', yanchor = 'bottom', showarrow = FALSE,
+        text = sprintf('%.4f m/z · %.0f s',
+          plot.mx[i, 'mz'], plot.mx[i, 'rt']),
+        font = list(size = 9, color = ink.muted))
+    ))
+  }
+  shapes = c(frames, leaders)
+
+  # Park each peak name on whichever side of its marker is clear of every inset,
+  # approximating the label as a box of roughly its rendered size
+  lw = 0.055
+  lh = 0.03
+  label.slots = list(
+    list(pos = 'middle right', off = c(0.008, 0, lw, lh)),
+    list(pos = 'middle left', off = c(-0.008 - lw, 0, lw, lh)),
+    list(pos = 'top center', off = c(-lw / 2, 0.008, lw, lh)),
+    list(pos = 'bottom center', off = c(-lw / 2, -0.008 - lh, lw, lh)))
+  lab.boxes = list()
+  text.pos = character(length(peak.names))
+  for (i in seq_along(peak.names)) {
+    rects = map(label.slots, ~ {
+      o = .x$off
+      x0 = px[i] + o[1]
+      y0 = py[i] + o[2] - if (o[2] == 0) o[4] / 2 else 0
+      c(x0, x0 + o[3], y0, y0 + o[4])
+    })
+    cost = map_dbl(rects, ~
+      sum(map_dbl(boxes, function(b) boxOverlap(.x, b))) +
+        2 * sum(map_dbl(lab.boxes, function(b) boxOverlap(.x, b))) +
+        # nudge back inside the plot area rather than off the edge
+        max(0, -.x[1]) + max(0, .x[2] - 1))
+    best = which.min(cost)
+    text.pos[i] = label.slots[[best]]$pos
+    lab.boxes[[i]] = rects[[best]]
+  }
+
+  hover.text = sprintf(
+    paste0('<b>%s</b><br>%.4f m/z · %.1f s<br>beta_cor %.4f · ',
+      'beta_snr %.2f<br>maxo %s · into %s<br>sample %d · %d scans'),
+    peak.names, plot.mx[, 'mz'], plot.mx[, 'rt'], plot.mx[, 'beta_cor'],
+    plot.mx[, 'beta_snr'],
+    formatC(plot.mx[, 'maxo'], format = 'd', big.mark = ','),
+    formatC(plot.mx[, 'into'], format = 'd', big.mark = ','),
+    as.integer(plot.mx[, 'sample']), n.scans)
+
+  p = plot_ly()
+
+  # Each inset is a trace pair on its own overlaid axis: the expanded window in
+  # grey, the integrated rtmin-rtmax region filled in the accent
+  hover.eic = '%{x:.1f} s · %{y:,.0f}<extra></extra>'
+  for (i in seq_along(peak.names)) {
+    k = i + 1
+    eic = eic.data[[i]]
+    in.peak = eic$rt >= plot.mx[i, 'rtmin'] & eic$rt <= plot.mx[i, 'rtmax']
+    p = p |>
+      add_trace(type = 'scatter', mode = 'lines',
+        x = eic$rt, y = eic$intensity,
+        line = list(color = baseline, width = 1),
+        xaxis = paste0('x', k), yaxis = paste0('y', k),
+        hovertemplate = hover.eic, showlegend = FALSE) |>
+      add_trace(type = 'scatter', mode = 'lines', fill = 'tozeroy',
+        x = eic$rt[in.peak], y = eic$intensity[in.peak],
+        line = list(color = accent, width = 2), fillcolor = accent.fill,
+        xaxis = paste0('x', k), yaxis = paste0('y', k),
+        hovertemplate = hover.eic, showlegend = FALSE)
+  }
+
+  # Markers go on last so an inset can never sit over a point or its name
+  p = p |>
+    add_trace(type = 'scatter', mode = 'markers+text',
+      x = plot.mx[, 'beta_cor'], y = plot.mx[, 'beta_snr'],
+      text = peak.names, textposition = text.pos,
+      textfont = list(size = 11, color = ink),
+      marker = list(size = 10, color = accent,
+        line = list(width = 2, color = surface)),
+      hoverinfo = 'text', hovertext = hover.text, showlegend = FALSE)
+
+  axisText = function(txt) list(text = txt,
+    font = list(size = 12, color = ink.muted))
+  layout.args = list(p,
+    title = list(
+      text = paste0('Peak shape vs within-peak S/N — ', nrow(plot.mx),
+        ' random chrom peaks'),
+      x = 0, xanchor = 'left', font = list(size = 15, color = ink)),
+    xaxis = list(title = axisText('beta_cor'), range = x.rng, domain = c(0, 1),
+      gridcolor = grid.col, zeroline = FALSE, linecolor = grid.col,
+      tickfont = list(size = 11, color = ink.muted)),
+    yaxis = list(title = axisText('beta_snr  (log10 S/N)'), range = y.rng,
+      domain = c(0, 1), gridcolor = grid.col, zeroline = FALSE,
+      linecolor = grid.col, tickfont = list(size = 11, color = ink.muted)),
+    shapes = shapes, annotations = annotations,
+    # plot_bgcolor is painted once per subplot, so an opaque value would have
+    # every inset stamp a filled rect over the markers and leaders beneath it
+    paper_bgcolor = surface, plot_bgcolor = 'rgba(0,0,0,0)',
+    hovermode = 'closest', showlegend = FALSE,
+    margin = list(l = 70, r = 40, t = 80, b = 60))
+  for (i in seq_along(peak.names)) {
+    k = i + 1
+    box = boxes[[i]]
+    eic = eic.data[[i]]
+    top = max(eic$intensity, na.rm = TRUE)
+    inset.axis = list(showgrid = FALSE, zeroline = FALSE, showline = FALSE,
+      showticklabels = FALSE, ticks = '', fixedrange = TRUE)
+    layout.args[[paste0('xaxis', k)]] = c(inset.axis,
+      list(domain = c(box[1], box[2]), anchor = paste0('y', k),
+        range = range(eic$rt)))
+    # Headroom so the apex never collides with the top of the frame
+    layout.args[[paste0('yaxis', k)]] = c(inset.axis,
+      list(domain = c(box[3], box[4]), anchor = paste0('x', k),
+        range = c(0, if (top > 0) top * 1.15 else 1)))
+  }
+  p = do.call(plotly::layout, layout.args)
+  attr(p, 'peak.data') = data.mx
+  p
+}
+set.seed(17)
+betaPlot.example = betaPlot(best.peaks)
+betaPlot.example
+library(htmlwidgets)
+saveWidget(betaPlot.example, 'betaPlotExample.html', selfcontained=FALSE, libdir='lib')
+# Caffeine diagnostic
+library(webchem)
+caffeine.cid = webchem::get_cid('caffeine')
+caffeine.mass = webchem::pc_prop(caffeine.cid |> pull(cid), 'MonoisotopicMass')
+caffeine.mz = as.numeric(caffeine.mass$MonoisotopicMass) + 1.00728
+caffeine.mzr = LCMStools::calcPPM(caffeine.mz, 10)
+pdf('plots/caffeine_peak_width.pdf', width = 9, height = 9)
+plotRandomPeaks(best.peaks |> filterMz(c(caffeine.mzr[1], caffeine.mzr[2])) |> filterRt(c(180, 250)))
+dev.off()
+plot(chromatogram(best.peaks |> filterMz(c(caffeine.mzr[1], caffeine.mzr[2])) |> filterRt(c(180, 250))))
+
+caffeine.mzr.wide = calcPPM(caffeine.mz, 100)
+plot(best.peaks |> filterMz(c(caffeine.mzr.wide[1], caffeine.mzr.wide[2])) |>
+  filterRt(c(180, 250)), type='XIC')
+# Need to manually pull out problem peaks
+mz.r = calcPPM(551.4259, 10)
+chromPeaks(best.peaks |> filterMz(c(mz.r[1], mz.r[2])))
+chromPeakSummary(best.peaks |> filterMz(c(mz.r[1], mz.r[2])), BetaDistributionParam())
+# CP1650 or CP7474
+
+chromPeaks(best.peaks.1 |> filterMz(c(mz.r[1], mz.r[2])))
+chromPeakSummary(best.peaks.1 |> filterMz(c(mz.r[1], mz.r[2])), BetaDistributionParam())
+# beta_cor and beta_snr come out different when calculated during findChromPeaks
+#' @rdname chromPeakSummary
+setMethod(
+  "chromPeakSummary",
+  signature(object = "XcmsExperiment", param = "BetaDistributionParam"),
+  function(object, param, msLevel = 1L, chunkSize = 2L, BPPARAM = bpparam()) {
+    if (length(msLevel) != 1)
+      stop("Can only perform peak metrics for one MS level at a time.")
+    if (!hasChromPeaks(object, msLevel = msLevel))
+      stop("No ChromPeaks definitions for MS level ", msLevel, " present.")
+    ## Define region to calculate metrics from for each file
+    cp <- chromPeaks(object, msLevel = msLevel)
+    f <- factor(cp[,"sample"], seq_along(object))
+    pal <- split.data.frame(cp[, c("mzmin", "mzmax", "rtmin", "rtmax")], f)
+    names(pal) <- seq_along(pal)
+    ## Manual chunk processing because we have to split `object` and `pal`
+    idx <- seq_along(object)
+    chunks <- split(idx, ceiling(idx / chunkSize))
+    pb <- progress_bar$new(format = paste0("[:bar] :current/:",
+                                           "total (:percent) in ",
+                                           ":elapsed"),
+                           total = length(chunks) + 1L, clear = FALSE)
+    pb$tick(0)
+    # mzf <- "wMean"
+    res <- lapply(chunks, function(z, ...) {
+      pb$tick()
+      .xmse_integrate_chrom_peaks(
+        .subset_xcms_experiment(object, i = z, keepAdjustedRtime = TRUE,
+                                ignoreHistory = TRUE),
+        pal = pal[z], intFun = .chrom_peak_beta_metrics,
+        msLevel = msLevel, BPPARAM = BPPARAM)
+    })
+    res <- do.call(rbind, res)
+    pb$tick()
+    res
+  })
+
+
+#' Calculates quality metrics for a chromatographic peak.
+#'
+#' @param x `list` of peak matrices (from a single MS level and from a single
+#'     file/sample).
+#'
+#' @param rt retention time for each peak matrix.
+#'
+#' @param peakArea `matrix` defining the chrom peak area.
+#'
+#' @author Pablo Vangeenderhuysen
+#'
+#' @noRd
+.chrom_peak_beta_metrics <- function(x, rt, peakArea, ...) {
+  res <- matrix(NA_real_, ncol = 2L, nrow = nrow(peakArea))
+  rownames(res) <- rownames(peakArea)
+  colnames(res) <- c("beta_cor","beta_snr")
+  for (i in seq_len(nrow(res))) {
+    rtr <- peakArea[i, c("rtmin", "rtmax")]
+    keep <- which(between(rt, rtr))
+    if (length(keep)) {
+      xsub <- lapply(x[keep], .pmat_filter_mz,
+                     mzr = peakArea[i, c("mzmin", "mzmax")])
+      nr <- vapply(xsub, nrow, NA_integer_)
+      res[i, c("beta_cor", "beta_snr")] <- .get_beta_values(
+          vapply(xsub[nr > 0], function(z) sum(z[, "intensity"]), NA_real_),
+          rt[keep][nr > 0])
+      }
+    }
+  res
+}
+
+# In findChromPeaks
+
+                # Implement a fit of a skewed gaussian (beta distribution)
+                # for peak shape and within-peak signal-to-noise ratio
+                # See https://doi.org/10.1186/s12859-023-05533-4 and
+                # https://github.com/sneumann/xcms/pull/685
+                if(verboseBetaColumns){
+                  peaks[p, c("beta_cor", "beta_snr")] <- .get_beta_values(pd)
+                }
+
+.get_beta_values <- function(intensity, rtime = seq_along(intensity),
+                             skews=c(3, 3.5, 4, 4.5, 5), zero.rm = TRUE){
+  if (zero.rm) {
+    ## remove 0 or NA intensities
+    keep <- which(intensity > 0)
+    rtime <- rtime[keep]
+    intensity <- intensity[keep]
+  }
+  if (length(intensity) < 5) {
+    best_cor <- NA
+    beta_snr <- NA
+  } else {
+    beta_sequence <- rep(.scale_zero_one(rtime), each = length(skews))
+    beta_vals <- t(matrix(dbeta(beta_sequence, shape1 = skews, shape2 = 5),
+                          nrow = length(skews)))
+    # matplot(beta_vals)
+    beta_cors <- cor(intensity, beta_vals)
+    best_cor <- max(beta_cors)
+    best_curve <- beta_vals[, which.max(beta_cors)]
+    noise_level <- sd(diff(.scale_zero_one(best_curve) -
+                           .scale_zero_one(intensity)))
+    beta_snr <- log10(max(intensity) / noise_level)
+  }
+  c(best_cor = best_cor, beta_snr = beta_snr)
+}
+
+# Redo with just beta_cor > 0.9 to check limits of threshold
+```
+Getting n scans from chrom peak data
+```{r}
+qc.data
+chromPeaks(best.peaks)[1,]
+```
+reprex for beta metric issue
+```{r}
+test.peaks <- qc.data |> findChromPeaks(CentWaveParam(ppm=1, peakwidth=c(4,36), noise = 8000,
+  snthresh = 0, mzdiff = 0.004, prefilter = c(10, 9000)))
+test.beta.metrics = chromPeakSummary(test.peaks, BetaDistributionParam())
+test.beta.metrics |> head()
+
+test.peaks.verbose <- qc.data |> findChromPeaks(CentWaveParam(ppm=1,
+  peakwidth=c(4,36), noise = 8000, snthresh = 0, mzdiff = 0.004, prefilter = c(10,
+  9000), verboseColumns = TRUE, verboseBetaColumns=TRUE), fitgauss = TRUE)
+chromPeaks(test.peaks.verbose) |> as.data.frame() |> head()
+chromPeaks(test.peaks.verbose) |> as.data.frame() |> select(c(beta_cor, beta_snr)) |> head()
+
+par(mfrow=c(1,1))
+plot(chromPeakChromatograms(test.peaks, peaks = rownames(chromPeaks(test.peaks))[5]))
+plot(chromPeakChromatograms(test.peaks.verbose, peaks = rownames(chromPeaks(test.peaks.verbose))[5]))
+```
+check correlation between beta_cor and beta_snr (colinearity issue)
+```{r}
+best.peaks
+best.peaks.beta
+ggplot(best.peaks.beta, aes(x=beta_cor, y=beta_snr)) +
+  geom_point() +
+  geom_smooth(method='lm') + 
+  theme_classic()
+beta.model = lm(beta_cor ~ beta_snr, best.peaks.beta |> as.data.frame())
+summary(beta.model)
+library(ggside)
+ggplot(best.peaks.beta, aes(x=beta_cor, y=beta_snr)) +
+  geom_bin2d(bins=120) +
+  scale_fill_viridis_c(trans='log10') +
+  geom_xsidehistogram(bins=120) +
+  geom_ysidehistogram(bins=60) +
+  theme_classic()
+```
+Filter peaks at 0.85 beta_cor threshold. SNR matters less
+```{r}
+plan(sequential)
+
+parameters = c(
+  NCP(name = 'ppm', bounds = c(1, 20)),
+  NCP(name = 'min_peakwidth', bounds = c(1, 10)),
+  NCP(name = 'max_peakwidth', bounds = c(5, 60)),
+  NDP(name = 'prefilter_scans', values = as.numeric(1:15)),
+  NCP(name = 'log_prefilter_intensity', bounds = c(2, 5)),
+  NCP(name = 'mzdiff', bounds = c(-0.001, 0.005)),
+  NCP(name = 'log_noise', bounds = c(2, 5))
+)
+
+constraints = c(
+  baybe.constraints$ContinuousLinearConstraint(
+    parameters = c('max_peakwidth', 'min_peakwidth'),
+    operator = '>=',
+    coefficients = c(1, -1),
+    rhs = 1
+  )
+)
+
+searchspace = baybe.searchspace$SearchSpace$from_product(parameters, constraints)
+
+target = baybe.targets$NumericalTarget(name='PPS')
+#  baybe.targets$NumericalTarget(name = 'mean_beta_cor'),
+#  baybe.targets$NumericalTarget(name = 'mean_beta_snr'),
+#  baybe.targets$NumericalTarget(name = 'npeaks')
+
+#objective = baybe.objectives$ParetoObjective(targets)
+objective = baybe.objectives$SingleTargetObjective(target)
+campaign = Campaign$Campaign(
+  searchspace = searchspace,
+  objective = objective
+)
+
+run.iteration = function(campaign, data, batch_size=4L, beta_cor_t = 0.9) {
+  recs = campaign$recommend(batch_size = batch_size)
+  print('Running recs:')
+  print(recs)
+  results = future_map(seq_len(nrow(recs)), ~ {
+    peaks.result = findChromPeaks(
+      data,
+      param = CentWaveParam(
+        ppm = recs[.x, 'ppm'],
+        peakwidth = c(recs[.x, 'min_peakwidth'], recs[.x, 'max_peakwidth']),
+        snthresh = 0,
+        prefilter = c(recs[.x, 'prefilter_scans'], 10^recs[.x, 'log_prefilter_intensity']),
+        mzdiff = recs[.x, 'mzdiff'],
+        noise = 10^recs[.x, 'log_noise']
+      )
+    )
+    beta.metrics = chromPeakSummary(peaks.result, BetaDistributionParam())
+#    good.peaks = sum(beta.metrics[, 'beta_cor'] > beta_cor_t, na.rm = TRUE)
+#    scored.peaks = sum(!is.na(beta.metrics[, 'beta_cor']))
+#    PPS = good.peaks^2 / (scored.peaks+1) 
+    # Revamp PPS
+    bc = beta.metrics[, 'beta_cor']
+    bc = bc[!is.na(bc)]
+    nines = function(r, cap = 3) pmin(-log10(1 - pmax(r, 0)), cap)
+    good.peaks = sum(pmax(nines(bc) - nines(beta_cor_t), 0))
+#    PPS = sum(q - nines(beta.metrics[beta.metrics]), na.rm = TRUE)
+    PPS = good.peaks^2 / (length(bc) + 1)
+    bind_cols(
+      recs[.x, ],
+      'PPS' = PPS
+#      'mean_beta_cor' = mean(beta.metrics[,1], na.rm = TRUE),
+#      'mean_beta_snr' = mean(beta.metrics[,2], na.rm = TRUE),
+#      npeaks = nrow(chromPeaks(peaks.result))
+    )
+#    campaign$add_measurements(bind_cols(
+#      recs[.x, ],
+#      mean_beta_cor = mean(beta.metrics[,1], na.rm=TRUE),
+#      mean_beta_snr = mean(beta.metrics[,2], na.rm=TRUE),
+#      npeaks = nrow(chromPeaks(peaks.result))
+#    ))
+  }, .options = furrr_options(seed=TRUE)) |> bind_rows()
+  print('Results:')
+  print(results)
+
+  campaign$add_measurements(results)
+  plot.progress(campaign)
+  list(recommendations = recs, measurements = results)
+}
+max.iterations = 50
+plan(multisession, workers = 4)
+tic()
+for (i in seq_len(max.iterations)) {
+  result = run.iteration(campaign, qc.data, batch_size = 4L, beta_cor_t = 0.85)
+}
+toc()
+```
+
+For plotting results while optimizer runs
+```{r}
+library(patchwork)
+library(tidyr)
+
+params = c('ppm', 'min_peakwidth', 'max_peakwidth', 'prefilter_scans',
+           'log_prefilter_intensity', 'mzdiff', 'log_noise')
+
+plot.progress = function(campaign) {
+  m = campaign$measurements |> as_tibble() |>
+    mutate(run = row_number(), best = cummax(PPS))
+
+  trace = ggplot(m, aes(run, PPS)) +
+    geom_point(alpha = 0.5) +
+    geom_step(aes(y = best), colour = 'firebrick') +
+    theme_classic()
+
+  marginals = m |>
+    pivot_longer(all_of(params), names_to = 'param') |>
+    ggplot(aes(value, PPS, colour = run)) +
+    geom_point() +
+    facet_wrap(~param, scales = 'free_x', nrow = 2) +
+    scale_colour_viridis_c() +
+    theme_classic()
+
+  print(trace / marginals + plot_layout(heights = c(1, 2)))
+}
+campaign$measurements |> arrange(desc(PPS)) |> head()
+plot.progress(campaign)
+
+peaks.2 = findChromPeaks(qc.data, CentWaveParam(
+  prefilter=c(5, 10^3.677),
+  noise = 10^4.67,
+  peakwidth = c(3.6, 8.25),
+  mzdiff = 0.005,
+  ppm = 6.65
+))
+plotRandomPeaks(peaks.2)
+nrow(chromPeaks(peaks.2))
+peaks.2
+```
+```{r}
+parameters = c(
+  NCP(name = 'ppm', bounds = c(1, 20)),
+  NCP(name = 'min_peakwidth', bounds = c(1, 10)),
+  NCP(name = 'max_peakwidth', bounds = c(5, 60)),
+  NDP(name = 'prefilter_scans', values = as.numeric(3:15)),
+  NCP(name = 'log_prefilter_intensity', bounds = c(2, 7)),
+  NCP(name = 'mzdiff', bounds = c(-0.01, 0.01)),
+  NCP(name = 'log_noise', bounds = c(2, 5))
+)
+
+constraints = c(
+  baybe.constraints$ContinuousLinearConstraint(
+    parameters = c('max_peakwidth', 'min_peakwidth'),
+    operator = '>=',
+    coefficients = c(1, -1),
+    rhs = 1
+  )
+)
+
+searchspace = baybe.searchspace$SearchSpace$from_product(parameters, constraints)
+
+recommender = TwoPhaseMetaRecommender(
+  initial_recommender = RandomRecommender(),
+  recommender = BotorchRecommender(),
+  switch_after = 4L
+)
+
+target = baybe.targets$NumericalTarget(name='PPS')
+
+objective = baybe.objectives$SingleTargetObjective(target)
+campaign.2 = Campaign$Campaign(
+  searchspace = searchspace,
+  objective = objective,
+  recommender = recommender
+)
+
+# partial dependence plot
+pd.surface = function(campaign, p1, p2, n = 30, n.bg = 100) {
+  m = campaign$measurements |> as_tibble()
+  range = sapply(params, \(p) range(m[[p]]))
+  bg = map_dfc(set_names(params), \(p) runif(n.bg, range[1, p], range[2, p]))
+  grid = expand_grid(a = seq(range[1, p1], range[2, p1], length.out = n),
+    b = seq(range[1, p2], range[2, p2], length.out = n))
+  preds = pmap_dbl(grid, \(a, b) {
+    q = bg; q[[p1]] = a; q[[p2]] = b
+    mean(campaign$posterior_stats(q)$PPS_mean)
+  })
+  plot.data = bind_cols(grid, pps = preds)
+  ggplot(plot.data, aes(x=a, y=b, z=pps)) +
+    geom_raster(aes(fill=pps)) +
+    geom_contour() +
+    geom_point(data=m, aes(x=.data[[p1]], y=.data[[p2]]),
+      inherit.aes = FALSE, color = 'white', alpha = 0.4, size = 0.8) +
+    scale_fill_viridis_c() +
+    labs(x=p1, y=p2) +
+    theme_classic()
+}
+campaign$measurements |> head()
+plot.data = pd.surface(campaign, 'min_peakwidth', 'max_peakwidth', n.bg = 500)
+ggplot(plot.data, aes(x=a, y=b, z=pps)) +
+  geom_raster(aes(fill=pps)) +
+  geom_contour() +
+  geom_point(data=campaign$measurements, aes(x=min_peakwidth, y = max_peakwidth),
+    inherit.aes = FALSE, color = 'white', alpha = 0.4, size = 0.8) +
+  scale_fill_viridis_c() +
+  theme_classic()
+
+pd.surface(campaign, 'min_peakwidth', 'max_peakwidth', n.bg = 500)
+pd.surface(campaign, 'ppm', 'mzdiff', n.bg = 500)
+pd.surface(campaign, 'prefilter_scans', 'log_prefilter_intensity', n.bg = 500)
+
+campaign.2 = Campaign$Campaign(
+  searchspace = searchspace,
+  objective = objective,
+  recommender = recommender
+)
+max.iterations = 50
+plan(multisession, workers = 4)
+tic()
+for (i in seq_len(max.iterations)) {
+  result = run.iteration(campaign.2, qc.data, batch_size = 4L, beta_cor_t = 0.85)
+}
+toc()
+campaign.2$measurements |> arrange(desc(PPS)) |> head()
+```
+Testing about parameters
+```{r}
+campaign.2.peaks = findChromPeaks(qc.data, CentWaveParam(
+  prefilter = c(3, 10^6.11),
+  noise = 100,
+  peakwidth = c(3.7, 14.1),
+  ppm = 18.6,
+  mzdiff = 0.006
+))
+
+campaign.2.peaks
+
+set.seed(17)
+plotRandomPeaks(campaign.2.peaks)
+
+campaign.2.peaks.mzdiff.1 = findChromPeaks(qc.data, CentWaveParam(
+  prefilter = c(3, 10^6.11),
+  noise = 100,
+  peakwidth = c(3.7, 14.1),
+  ppm = 18.6,
+  mzdiff = 0.005
+))
+set.seed(17)
+plotRandomPeaks(campaign.2.peaks.mzdiff.1)
+
+campaign.2.peaks.mzdiff.2 = findChromPeaks(qc.data, CentWaveParam(
+  prefilter = c(3, 10^6.11),
+  noise = 100,
+  peakwidth = c(3.7, 14.1),
+  ppm = 18.6,
+  mzdiff = 0.01
+))
+set.seed(17)
+plotRandomPeaks(campaign.2.peaks.mzdiff.2)
+
+campaign.2.peaks.mzdiff.neg = findChromPeaks(qc.data, CentWaveParam(
+  prefilter = c(3, 10^6.11),
+  noise = 100,
+  peakwidth = c(3.7, 14.1),
+  ppm = 18.6
+#  mzdiff = -0.005
+))
+set.seed(17)
+plotRandomPeaks(campaign.2.peaks.mzdiff.neg)
+plotRandomPeaks(campaign.2.peaks.mzdiff.neg)
+
+nrow(chromPeaks(campaign.2.peaks.mzdiff.1))
+nrow(chromPeaks(campaign.2.peaks.mzdiff.2))
+nrow(chromPeaks(campaign.2.peaks.mzdiff.neg))
+
+ex.peak.1.mzr = calcPPM(129.0553, 10)
+ex.peak.2.mzr = calcPPM(129.0666, 10)
+ex.peak.1.names = campaign.2.peaks.mzdiff.1 |> 
+  filterMz(c(ex.peak.1.mzr[1], ex.peak.1.mzr[2])) |>
+  filterRt(c(30, 50)) |>
+  chromPeaks() |>
+  rownames()
+ex.peak.2.names = campaign.2.peaks.mzdiff.1 |> 
+  filterMz(c(ex.peak.2.mzr[1], ex.peak.2.mzr[2])) |>
+  chromPeaks() |>
+  rownames()
+ex.peak.1.names |> as.vector()
+c(ex.peak.1.names, ex.peak.2.names)
+plot(chromPeakChromatograms(campaign.2.peaks.mzdiff.1, peaks = c(ex.peak.1.names, ex.peak.2.names)))
+
+ex.peak.1.names = campaign.2.peaks.mzdiff.2 |> 
+  filterMz(c(ex.peak.1.mzr[1], ex.peak.1.mzr[2])) |>
+  filterRt(c(30, 50)) |>
+  chromPeaks() |>
+  rownames()
+ex.peak.2.names = campaign.2.peaks.mzdiff.2 |> 
+  filterMz(c(ex.peak.2.mzr[1], ex.peak.2.mzr[2])) |>
+  chromPeaks() |>
+  rownames()
+ex.peak.1.names |> as.vector()
+c(ex.peak.1.names, ex.peak.2.names)
+plot(chromPeakChromatograms(campaign.2.peaks.mzdiff.2, peaks = c(ex.peak.1.names, ex.peak.2.names)))
+
+ex.peak.1.names = campaign.2.peaks.mzdiff.neg |> 
+  filterMz(c(ex.peak.1.mzr[1], ex.peak.1.mzr[2])) |>
+  filterRt(c(30, 50)) |>
+  chromPeaks() |>
+  rownames()
+ex.peak.2.names = campaign.2.peaks.mzdiff.neg |> 
+  filterMz(c(ex.peak.2.mzr[1], ex.peak.2.mzr[2])) |>
+  chromPeaks() |>
+  rownames()
+c(ex.peak.1.names, ex.peak.2.names)
+plot(chromPeakChromatograms(campaign.2.peaks.mzdiff.neg, peaks = c(ex.peak.1.names, ex.peak.2.names)))
+
+ex.peak.1.mzr = calcPPM(196.0856, 10)
+ex.peak.2.mzr = calcPPM(196.0918, 10)
+ex.peak.1.names = campaign.2.peaks.mzdiff.neg |> 
+  filterMz(c(ex.peak.1.mzr[1], ex.peak.1.mzr[2])) |>
+  chromPeaks() |>
+  rownames()
+ex.peak.2.names = campaign.2.peaks.mzdiff.neg |> 
+  filterMz(c(ex.peak.2.mzr[1], ex.peak.2.mzr[2])) |>
+  chromPeaks() |>
+  rownames()
+c(ex.peak.1.names, ex.peak.2.names)
+plot(chromPeakChromatograms(campaign.2.peaks.mzdiff.neg, peaks = c(ex.peak.1.names, ex.peak.2.names)))
+
+ex.peak.1.mzr = calcPPM(196.0856, 10)
+ex.peak.2.mzr = calcPPM(196.0918, 10)
+ex.peak.1.names = campaign.2.peaks.mzdiff.1 |> 
+  filterMz(c(ex.peak.1.mzr[1], ex.peak.1.mzr[2])) |>
+  chromPeaks() |>
+  rownames()
+ex.peak.2.names = campaign.2.peaks.mzdiff.1 |> 
+  filterMz(c(ex.peak.2.mzr[1], ex.peak.2.mzr[2])) |>
+  chromPeaks() |>
+  rownames()
+c(ex.peak.1.names, ex.peak.2.names)
+plot(chromPeakChromatograms(campaign.2.peaks.mzdiff.1, peaks = c(ex.peak.1.names, ex.peak.2.names)))
+
+# Testing peak quality for ppm = 2, 6, 18
+qc.peaks.ppm.2 = findChromPeaks(qc.data,
+  CentWaveParam(
+    prefilter = c(3, 10^6.11),
+    noise = 100,
+    peakwidth = c(3.7, 14.1),
+    ppm = 2
+  ))
+qc.peaks.ppm.6 = findChromPeaks(qc.data,
+  CentWaveParam(
+    prefilter = c(3, 10^6.11),
+    noise = 100,
+    peakwidth = c(3.7, 14.1),
+    ppm = 6
+  ))
+qc.peaks.ppm.18 = findChromPeaks(qc.data,
+  CentWaveParam(
+    prefilter = c(3, 10^6.11),
+    noise = 100,
+    peakwidth = c(3.7, 14.1),
+    ppm = 18 
+  ))
+
+qc.peaks.ppm.2
+walk(list(qc.peaks.ppm.2, qc.peaks.ppm.6, qc.peaks.ppm.18), plotRandomPeaks, n=16)
+qc.peaks.ppm.2
+qc.peaks.ppm.6
+qc.peaks.ppm.18
+# ppm at 18 is fine
+```
+```{r}
+peaks = campaign.2.peaks.mzdiff.neg
+plotRandomPeaks(peaks)
+
+# Filter by beta_cor
+peaks
+chromPeakSummary(peaks, BetaDistributionParam())[,'beta_cor']
+good.peaks = which(chromPeakSummary(peaks, BetaDistributionParam())[,'beta_cor'] > 0.85)
+good.peaks |> length()
+chrom.peaks = chromPeaks(peaks)
+ggplot(chrom.peaks, aes(x=rt)) +
+  geom_histogram(bins=100) +
+  geom_histogram(data=chromPeaks(peaks)[good.peaks,], color='red', fill='red', bins=100) +
+  theme_classic()
+
+chromPeaks(peaks)[good.peaks,] |> nrow()
+peaks.beta.filtered = filterChromPeaks(peaks, keep=good.peaks)
+peaks.beta.filtered
+set.seed(17)
+plotRandomPeaks(peaks, n=16)
+plotRandomPeaks(peaks.beta.filtered, n=16)
+
+# just qc data
+qc.peaks = findChromPeaks(qc.data |> filterRt(c(25, 480)), CentWaveParam(
+  prefilter = c(3, 10^6.11),
+  noise = 100,
+  peakwidth = c(3.7, 14.1),
+  ppm = 18.6,
+  mzdiff = 0.001
+))
+# Apply params to all data
+peaks = findChromPeaks(pos.data |> filterRt(c(25, 480)), CentWaveParam(
+  prefilter = c(3, 10^6.11),
+  noise = 100,
+  peakwidth = c(3.7, 14.1),
+  ppm = 18.6
+))
+
+filterBeta = function(object, cor.t=0.85, snr.t = 0) {
+  beta.scores = chromPeakSummary(object, BetaDistributionParam())
+  good.peaks = which(beta.scores[,'beta_cor'] > cor.t & beta.scores[,'beta_snr'] > snr.t)
+#  good.peaks = which(chromPeakSummary(object, BetaDistributionParam())[,'beta_cor'] > t )
+  filterChromPeaks(object, keep = good.peaks)
+}
+#filterBeta(peaks)
+peaks.filtered = filterBeta(peaks)
+peaks
+peaks.filtered
+# 140k to 79k
+plotRandomPeaks(peaks.filtered, n = 16)
+
+
+qc.peaks.filtered = filterBeta(qc.peaks)
+qc.peaks
+qc.peaks.filtered
+
+peaks.grouped = groupChromPeaks(peaks.filtered, param = PeakDensityParam(
+  sampleGroups = sampleData(peaks.filtered)$year,
+  minFraction = 0.5,
+  bw = 5,
+  binSize = 0.01
+))
+
+peaks.grouped
+set.seed(17)
+rand.features = featureChromatograms(
+  peaks.grouped,
+  features = sample(seq_len(nrow(featureDefinitions(peaks.grouped))), 9)
+)
+par(mfrow=c(3,3))
+plot(rand.features, 
+  col = sample.colors,
+  peakBg = paste0(sample.colors[chromPeaks(rand.features)[,'sample']], '10'))
+featureDefinitions(rand.features)
+plotRandomPeaks(peaks.grouped)
+```
+Need to optimize peak grouping parameters
+```{r}
+feature.report = function(XcmsExperiment) {
+  cp = chromPeaks(XcmsExperiment)
+  fd = featureDefinitions(XcmsExperiment)
+  map_dfr(seq_len(nrow(fd)), \(i) {
+    idx = fd$peakidx[[i]]
+    o = order(-cp[idx, 'into'])
+    smp = cp[idx, 'sample'][o]
+    rt = cp[idx, 'rt'][o]
+    w = cp[idx, 'into'][o]
+    keep = !duplicated(smp)
+    rt = rt[keep]; w = w[keep]
+    tibble(
+      feature = rownames(fd)[i],
+      mzmed = fd$mzmed[i],
+      rtmed = fd$rtmed[i],
+      n.files = length(rt),
+      n.peaks = length(idx),
+      spread = if (length(rt) > 1)
+        sqrt(sum(w * (rt - weighted.mean(rt, w))^2) / sum(w)) else NA_real_
+    )
+  })
+}
+feature.report(peaks.grouped)
+feature.report(peaks.grouped)[rand.features |> featureDefinitions() |> rownames(),]
+rand.feature.names = rand.features |> featureDefinitions() |> rownames()
+rand.feature.names
+feature.report(peaks.grouped) |> dplyr::filter(feature %in% rand.feature.names)
+feature.report(peaks.grouped) |> tail()
+# spread for problem group is like 2.95. everything else safely under 0.5
+
+score.grouping = function(XcmsExperiment, spread.t = 2.0, cap = 3) {
+  cp = chromPeaks(XcmsExperiment)
+  fd = featureDefinitions(XcmsExperiment)
+  n.files = length(XcmsExperiment)
+ 
+  if (!nrow(fd)) return(0)
+ 
+  stats = map_dfr(seq_len(nrow(fd)), \(i) {
+    idx = fd$peakidx[[i]]
+    rt = cp[idx, 'rt']
+    smp = cp[idx, 'sample']
+    into = cp[idx, 'into']
+ 
+    # One apex per file. If grouping put two peaks from the same file into
+    # one feature, that's already a sign of over-merging, so keep the
+    # strongest and let the spread term catch the rest.
+    # Check if multiple integrations per sample. Should be 1 per
+    keep = !duplicated(smp[order(-into)])
+    # Take rt from biggest
+    rt = rt[order(-into)][keep]
+    # Use integration for weight
+    w = into[order(-into)][keep]
+ 
+    tibble(
+      n.files.present = length(rt),
+      # intensity-weighted sd of apex times, in seconds
+      spread = if (length(rt) > 1)
+        sqrt(sum(w * (rt - weighted.mean(rt, w))^2) / sum(w)) else 0
+    )
+  })
+ 
+  # complete features only: present in every QC injection
+  complete = stats |> filter(n.files.present == n.files)
+  if (!nrow(complete)) return(0)
+ 
+  # quality weight, on the same nines-style scale as the peak score:
+  # spread of 0 scores `cap`, spread of spread.t scores 0, no negatives.
+  q = pmax(pmin(-log10(pmax(complete$spread, 1e-3) / spread.t), cap), 0)
+ 
+  sum(q)^2 / nrow(stats)
+}
+
+score.grouping(qc.peaks.grouped)
+featureDefinitions(qc.peaks.grouped)$peakidx |> head()
+featureDefinitions(qc.peaks.grouped) |> head()
+
+parameters.grouping = c(
+  NCP(name = 'bw', bounds = c(0.5, 15)),
+  NCP(name = 'binSize', bounds = c(0.002, 0.05)),
+  NCP(name = 'minFraction', bounds = c(0.3, 1.0)),
+  NCP(name = 'ppm', bounds = c(0, 20))
+)
+
+searchspace.grouping = baybe.searchspace$SearchSpace$from_product(parameters.grouping)
+
+objective.grouping = baybe.objectives$SingleTargetObjective(
+  baybe.targets$NumericalTarget(name = 'group_score'))
+campaign.grouping = Campaign$Campaign(
+  searchspace = searchspace.grouping,
+  objective = objective.grouping
+)
+
+run.grouping.iteration = function(campaign, peaks.result, batch_size = 4L) {
+  recs = campaign$recommend(batch_size = batch_size)
+  results = future_map(seq_len(nrow(recs)), ~ {
+    grouped = groupChromPeaks(
+      peaks.result,
+      param = PeakDensityParam(
+        sampleGroups = rep(1, length(peaks.result)),
+        bw = recs[.x, 'bw'],
+        binSize = recs[.x, 'binSize'],
+        minFraction = recs[.x, 'minFraction'],
+        ppm = recs[.x, 'ppm']
+      )
+    )
+    bind_cols(recs[.x, ], 'group_score' = score.grouping(grouped))
+  }, .options = furrr_options(seed = TRUE)) |> bind_rows()
+ 
+  campaign$add_measurements(results)
+  results
+}
+
+max.iterations = 50
+plan(sequential)
+tic()
+for (i in seq_len(max.iterations)) {
+  result = run.grouping.iteration(campaign.grouping, qc.peaks, batch_size = 4L)
+}
+toc()
+campaign.grouping$measurements |> arrange(desc(group_score)) |> head()
+
+#qc.peaks.filtered = filterBeta(qc.peaks)
+qc.peaks.grouped = groupChromPeaks(qc.peaks.filtered, PeakDensityParam(
+  binSize = 0.002,
+  bw = 0.5,
+  minFraction = 0.9,
+  ppm = 18,
+  sampleGroups=rep(1,4)
+))
+feature.report(qc.peaks.grouped)
+
+rand.features = featureChromatograms(
+  qc.peaks.grouped,
+  features = sample(seq_len(nrow(featureDefinitions(qc.peaks.grouped))), 16)
+)
+par(mfrow=c(3,3))
+plot(rand.features, 
+  col = sample.colors,
+  peakBg = paste0(sample.colors[chromPeaks(rand.features)[,'sample']], '10'))
+featureDefinitions(rand.features)
+plotRandomPeaks(qc.peaks.grouped)
+
+peaks.grouped = groupChromPeaks(peaks.filtered, PeakDensityParam(
+  sampleGroups = sampleData(peaks.filtered)$year,
+  binSize = 0.002,
+  bw = 0.5,
+  minFraction = 0.9,
+  ppm = 18
+  )
+)
+
+set.seed(17)
+rand.features = featureChromatograms(
+  peaks.grouped,
+  features = sample(seq_len(nrow(featureDefinitions(peaks.grouped))), 16)
+)
+par(mfrow=c(3,3))
+plot(rand.features, 
+  col = sample.colors,
+  peakBg = paste0(sample.colors[chromPeaks(rand.features)[,'sample']], '10'))
+featureDefinitions(rand.features)
+
+chromPeaks(qc.peaks.filtered) |> head()
+chromPeaks(qc.peaks.filtered)[80:84, ]
+
+resolution.test = featureDefinitions(qc.peaks.grouped)
+resolution.test |> head()
+resolution.test |>  slice(1)
+resolution.test$peakidx[[1]]
+resolution.test |> filter(npeaks > 4)
+resolution.test$peakidx[[79]]
+chromPeaks(qc.peaks.grouped) |> head()
+chromPeaks(qc.peaks.grouped)[82,]
+plot(chromatogram(qc.peaks.grouped |> 
+  filterChromPeaks(resolution.test$peakidx[[1]]) |> 
+  filterRt(c(0, 40))))
+par(mfrow= c(3,3))
+for(peak in resolution.test$peakidx[[79]]) {
+  print(peak)
+  sample = chromPeaks(qc.peaks.grouped)[peak,'sample']
+  mzr = c(chromPeaks(qc.peaks.grouped)[peak, 'mzmin'], chromPeaks(qc.peaks.grouped)[peak, 'mzmax'])
+  rtr = c(chromPeaks(qc.peaks.grouped)[peak, 'rtmin'] - 30, chromPeaks(qc.peaks.grouped)[peak, 'rtmax']+30)
+  plot(chromatogram(qc.peaks.grouped |> 
+    filterChromPeaks(peak) |> 
+    filterFile(sample) |>
+    filterMz(c(mzr[1], mzr[2])) |>
+    filterRt(c(rtr[1], rtr[2]))), main = paste0(peak, ' -- ', sample))
+}
+chromPeaks(qc.peaks.grouped)[resolution.test$peakidx[[79]],]
+plotRandomPeaks(qc.peaks.grouped |> filterChromPeaks(resolution.test$peakidx[[79]]), n = 5)
+chromPeaks(qc.peaks.grouped)[80:85,]
+par(mfrow=c(1,1))
+plot(featureChromatograms(qc.peaks.grouped, features = 'FT0001'))
+featureValues(qc.peaks.grouped) |> head()
+
+qc.peaks.merged = refineChromPeaks(qc.peaks.filtered,
+  MergeNeighboringPeaksParam(
+    expandRt = 0,
+    expandMz = 0,
+    minProp = 0.75
+  )
+)
+qc.peaks.merged.grouped = groupChromPeaks(qc.peaks.merged, PeakDensityParam(
+  binSize = 0.002,
+  bw = 0.5,
+  minFraction = 0.9,
+  ppm = 18,
+  sampleGroups=rep(1,4)
+))
+feature.report(qc.peaks.merged.grouped)
+qc.peaks.grouped.merged
+resolution.test = featureDefinitions(qc.peaks.merged.grouped)
+resolution.test |> head()
+resolution.test |> filter(npeaks > 4)
+resolution.test |> filter(between(rtmed, 400, 405))
+
+rand.features = featureChromatograms(
+  qc.peaks.merged.grouped,
+  features = sample(seq_len(nrow(featureDefinitions(qc.peaks.merged.grouped))), 16)
+)
+par(mfrow=c(3,3))
+plot(rand.features, 
+  col = sample.colors,
+  peakBg = paste0(sample.colors[chromPeaks(rand.features)[,'sample']], '10'))
+featureDefinitions(rand.features)
+plotRandomPeaks(qc.peaks.merged.grouped)
+
+peaks.merged = refineChromPeaks(peaks,
+  MergeNeighboringPeaksParam(
+    expandRt = 0,
+    expandMz = 0,
+    minProp = 0.9
+  )
+)
+peaks.merged = filterBeta(peaks.merged)
+plotRandomPeaks(peaks.merged, n=25)
+peaks.grouped = groupChromPeaks(peaks.merged,
+  PeakDensityParam(
+    binSize = 0.002,
+    bw = 0.5,
+    minFraction = 0.5,
+    ppm = 18,
+    sampleGroups = sampleData(peaks.filtered)$year
+    )
+)
+plotRandFeatures = function(x, n=16) {
+  rand.features = featureChromatograms(
+    x,
+    features = sample(seq_len(nrow(featureDefinitions(x))), n)
+  )
+  plot(rand.features, 
+    col = sample.colors,
+    peakBg = paste0(sample.colors[chromPeaks(rand.features)[,'sample']], '10'))
+  featureDefinitions(rand.features)
+}
+
+peaks.filled = fillChromPeaks(peaks.grouped, ChromPeakAreaParam())
+plotRandFeatures(peaks.filled)
+ft2157 = featureDefinitions(peaks.filled |> filterMz(c(256.1185, 256.1194)) |>
+  filterRt(c(70, 90)))
+ft2157$peakidx[[1]][2]
+
+results = quantify(peaks.filled, method = 'sum', value='into', filled=FALSE)
+results
+#featurePeakidx(qc.peaks.grouped)
+#featureChromPeaks(qc.peaks.grouped)
+```
+Cleaning and rest of analysis
+```{r}
+library(SummarizedExperiment)
+library(ropls)
+assays(results)$raw_filled = featureValues(peaks.filled, method='sum', value='into', filled = TRUE)
+na_unidis = function(x) {
+  na = is.na(x)
+  if (any(na)) {
+    min = min(x, na.rm = TRUE)
+    x[na] = runif(sum(na), min = min/2, max = min)
+  }
+  x
+}
+set.seed(17)
+tmp = apply(assay(results, 'raw_filled'), MARGIN = 1, na_unidis)
+assays(results)$raw_filled_imp = t(tmp)
+rm(tmp)
+
+print(assay(results, 'raw') |> is.na() |> sum())
+print(assay(results, 'raw_filled') |> is.na() |> sum())
+print(assay(results, 'raw_filled_imp') |> is.na() |> sum())
+# Median scaling
+mdns = apply(assay(results, 'raw_filled'), MARGIN = 2, median, na.rm = TRUE)
+nf_mdn = mdns / median(mdns)
+assays(results)$norm_imp = sweep(assay(results, 'raw_filled_imp'), MARGIN = 2, nf_mdn, FUN = '/')
+
+# log2 transform w/ pca
+pca = opls(assay(results, 'norm_imp') |> log2() |> t(), scaleC = 'pareto', predI=3, fig.pdfC = 'none')
+plot(pca, parPaletteVc = year.colors, parAsColFcVn = sprintf('%02d', colData(results)$year),
+  plotSubC='normalized, imputed, pareto scaled')
+
+peaks.filled |> 
+  filterFile(19:22) |> 
+  filterRt(c(200, 250)) |>
+  filterMz(c(195.08, 195.09)) |> 
+  chromatogram() |> 
+  plot()
+par(mfrow=c(2,2))
+for(file in 19:22){
+  peaks |>
+    filterFile(file) |>
+    filterRt(c(200,250)) |>
+    filterMz(c(195.08, 195.09)) |>
+    chromatogram() |>
+    plot()
+}
+for(file in 19:22){
+  peaks.merged |>
+    filterFile(file) |>
+    filterRt(c(200,250)) |>
+    filterMz(c(195.08, 195.09)) |>
+    chromatogram() |>
+    plot()
+}
+for(file in 19:22){
+  peaks.grouped |>
+    filterFile(file) |>
+    filterRt(c(200,250)) |>
+    filterMz(c(195.08, 195.09)) |>
+    chromatogram() |>
+    plot()
+}
+for(file in 19:22){
+  peaks.filtered |>
+    filterFile(file) |>
+    filterRt(c(200,250)) |>
+    filterMz(c(195.08, 195.09)) |>
+    chromatogram() |>
+    plot()
+}
+# Caffeine in QC not subsettable.
+featureDefinitions(peaks.filled |> filterMz(c(195.08, 195.09)))
+table(colData(results.unfiltered)$year, useNA = 'ifany')
+factor(colData(results.unfiltered)$year) |> levels()
+sampleData(peaks.filled) |> nrow()
+par(mfrow=c(1,1))
+featureChromatograms(peaks.filled, features = 'FT1305')[,19:22] |> plot()
+featureValues(peaks.filled, method='sum', value='into', filled=TRUE)['FT1305', 19:22]
+#plot(featureChromatograms(peaks.filled, features = 'FT1346'),
+#  col = sample.colors,
+#  peakBg = adjust_transparency(sample.colors[chromPeaks(peaks.filled)[,'sample']], 0.10))
+featureValues(peaks.filled)['FT1305',]
+
+# D-ratio filter
+results.unfiltered = results
+filter.dratio = DratioFilter(
+  threshold = 0.2,
+  qcIndex = is.na(results$year),
+  studyIndex = !is.na(results$year),
+  mad = TRUE # Median Absolute Deviation instead of standard deviation
+)
+results = filterFeatures(results, filter = filter.dratio, assay = 'norm_imp')
+nrow(results)
+
+pca.filtered = opls(assay(results, 'norm_imp') |> log2() |> t(), 
+  scaleC = 'pareto', predI=3, fig.pdfC = 'none')
+plot(pca.filtered, parPaletteVc = year.colors, parAsColFcVn = sprintf('%02d', colData(results)$year),
+  plotSubC='normalized, imputed, pareto scaled')
+
+assay(results, 'norm_imp')['FT1305',]
+assay(results.unfiltered, 'norm_imp')['FT1305',]
+caf = assay(results.unfiltered, 'norm_imp')['FT1305', ]
+sd(caf[is.na(colData(results.unfiltered)$year)])
+sd(caf[!is.na(colData(results.unfiltered)$year)])
+sd(caf[is.na(colData(results.unfiltered)$year)]) / sd(caf[!is.na(colData(results.unfiltered)$year)])
+```
+```{r}
+peaks.grouped.defaults = groupChromPeaks(peaks.filtered, PeakDensityParam(
+  sampleGroups = sampleData(peaks.filtered)$year
+))
+plotRandFeatures(peaks.grouped.defaults)
+featureValues(peaks.grouped.defaults)['FT1489',]
+```
+
+above is fubar. redo to figure out where caffeine is getting messed up
+```{r}
+peaks = findChromPeaks(pos.data |> filterRt(c(25, 480)), CentWaveParam(
+  prefilter = c(3, 10^6.11),
+  noise = 100,
+  peakwidth = c(3.7, 14.1),
+  ppm = 18.6
+))
+for(file in 19:22){
+  peaks |>
+    filterFile(file) |>
+    filterRt(c(200,250)) |>
+    filterMz(c(195.08, 195.09)) |>
+    chromatogram() |>
+    plot()
+}
+peaks |> filterFile(19:22) |> filterRt(c(200,250)) |> filterMz(c(195.08, 195.09)) |>
+chromPeaks() |> bind_cols(
+  peaks |> filterFile(19:22) |> filterRt(c(200,250)) |> filterMz(c(195.08, 195.09)) |>
+  chromPeakSummary(BetaDistributionParam())
+)
+
+peaks.merged = refineChromPeaks(peaks,
+  MergeNeighboringPeaksParam(
+    expandRt = 1,
+    expandMz = 0,
+    minProp = 0.5
+  )
+)
+for(file in 19:22){
+  peaks.merged |>
+    filterFile(file) |>
+    filterRt(c(200,250)) |>
+    filterMz(c(195.08, 195.09)) |>
+    chromatogram() |>
+    plot()
+}
+peaks.merged |> filterFile(19:22) |> filterRt(c(200,250)) |> filterMz(c(195.08, 195.09)) |>
+chromPeaks() |> bind_cols(
+  peaks.merged |> filterFile(19:22) |> filterRt(c(200,250)) |> filterMz(c(195.08, 195.09)) |>
+  chromPeakSummary(BetaDistributionParam())
+)
+
+peaks.filtered = filterBeta(peaks.merged)
+for(file in 19:22){
+  peaks.filtered |>
+    filterFile(file) |>
+    filterRt(c(200,250)) |>
+    filterMz(c(195.08, 195.09)) |>
+    chromatogram() |>
+    plot()
+}
+peaks.grouped = groupChromPeaks(peaks.filtered,
+  PeakDensityParam(
+    binSize = 0.002,
+    bw = 0.5,
+    minFraction = 0.5,
+    ppm = 18,
+    sampleGroups = sampleData(peaks.filtered)$year
+    )
+)
+for(file in 19:22){
+  peaks.grouped |>
+    filterFile(file) |>
+    filterRt(c(200,250)) |>
+    filterMz(c(195.08, 195.09)) |>
+    chromatogram() |>
+    plot()
+}
+peaks.filled = fillChromPeaks(peaks.grouped, ChromPeakAreaParam())
+for(file in 19:22){
+  peaks.filled |>
+    filterFile(file) |>
+    filterRt(c(200,250)) |>
+    filterMz(c(195.08, 195.09)) |>
+    chromatogram() |>
+    plot()
+}
+plotRandFeatures(peaks.filled)
+wide.fts = featureDefinitions(peaks.filled) |> arrange(desc(rtmax - rtmin)) |> dplyr::slice(1:9) |> rownames()
+plot(featureChromatograms(peaks.filled, features = wide.fts))
+```
+```{r}
+results = quantify(peaks.filled, method = 'sum', value='into', filled=FALSE)
+
+assays(results)$raw_filled = featureValues(peaks.filled, method='sum', value='into', filled = TRUE)
+na_unidis = function(x) {
+  na = is.na(x)
+  if (any(na)) {
+    min = min(x, na.rm = TRUE)
+    x[na] = runif(sum(na), min = min/2, max = min)
+  }
+  x
+}
+set.seed(17)
+tmp = apply(assay(results, 'raw_filled'), MARGIN = 1, na_unidis)
+assays(results)$raw_filled_imp = t(tmp)
+rm(tmp)
+
+print(assay(results, 'raw') |> is.na() |> sum())
+print(assay(results, 'raw_filled') |> is.na() |> sum())
+print(assay(results, 'raw_filled_imp') |> is.na() |> sum())
+# Median scaling
+mdns = apply(assay(results, 'raw_filled'), MARGIN = 2, median, na.rm = TRUE)
+nf_mdn = mdns / median(mdns)
+assays(results)$norm_imp = sweep(assay(results, 'raw_filled_imp'), MARGIN = 2, nf_mdn, FUN = '/')
+
+# log2 transform w/ pca
+pca = opls(assay(results, 'norm_imp') |> log2() |> t(), scaleC = 'pareto', predI=3, fig.pdfC = 'none')
+plot(pca, parPaletteVc = year.colors, parAsColFcVn = sprintf('%02d', colData(results)$year),
+  plotSubC='normalized, imputed, pareto scaled')
+
+# Dratio filter
+results.unfiltered = results
+filter.dratio = DratioFilter(
+  threshold = 0.25,
+  qcIndex = is.na(results$year),
+  studyIndex = !is.na(results$year),
+  mad = TRUE # Median Absolute Deviation instead of standard deviation
+)
+results = filterFeatures(results, filter = filter.dratio, assay = 'norm_imp')
+nrow(results)
+
+pca.filtered = opls(assay(results, 'norm_imp') |> log2() |> t(), 
+  scaleC = 'pareto', predI=3, fig.pdfC = 'none')
+plot(pca.filtered, parPaletteVc = year.colors, parAsColFcVn = sprintf('%02d', colData(results)$year),
+  plotSubC='normalized, imputed, pareto scaled')
+
+caffeine = featureDefinitions(peaks.filled |> filterMz(c(195.08, 195.09)) |>
+  filterRt(c(200, 250)))
+caffeine
+assay(results, 'norm_imp')[rownames(caffeine),]
+assay(results.unfiltered, 'norm_imp')['FT1305',]
+caf = assay(results.unfiltered, 'norm_imp')[rownames(caffeine), ]
+sd(caf[is.na(colData(results.unfiltered)$year)])
+sd(caf[!is.na(colData(results.unfiltered)$year)])
+sd(caf[is.na(colData(results.unfiltered)$year)]) / sd(caf[!is.na(colData(results.unfiltered)$year)])
+sd(caf[!is.na(colData(results.unfiltered)$year)]) / sd(caf[is.na(colData(results.unfiltered)$year)])
+
+mad(caf[is.na(colData(results.unfiltered)$year)]) /
+  mad(caf[!is.na(colData(results.unfiltered)$year)])
+
+par(mfrow=c(1,1))
+plot(featureChromatograms(peaks.filled, features='FT4328'))
+plot(featureChromatograms(peaks.filled, features='FT2048'))
+```
+
+End-to-end campaign
+```{r}
+library(SummarizedExperiment)
+#library(ropls)
+library(ggplot2)
+library(readr)
+library(patchwork)
+library(tidyr)
+qc.data = pos.data |> filterFile(which(is.na(sampleData(pos.data)$year)))
+
+na_unidis = function(x) {
+  na = is.na(x)
+  if (any(na)) {
+    min = min(x, na.rm = TRUE)
+    x[na] = runif(sum(na), min = min/2, max = min)
+  }
+  x
+}
+
+filterBeta = function(object, cor.t=0.85, snr.t = 0) {
+  beta.scores = chromPeakSummary(object, BetaDistributionParam())
+  good.peaks = which(beta.scores[,'beta_cor'] > cor.t & beta.scores[,'beta_snr'] > snr.t)
+#  good.peaks = which(chromPeakSummary(object, BetaDistributionParam())[,'beta_cor'] > t )
+  filterChromPeaks(object, keep = good.peaks)
+}
+
+baybe = import('baybe')
+torch = import('torch')
+baybe.parameters = import('baybe.parameters')
+baybe.constraints = import('baybe.constraints')
+baybe.searchspace = import('baybe.searchspace')
+baybe.targets = import('baybe.targets')
+baybe.objectives = import('baybe.objectives')
+baybe.recommenders = import('baybe.recommenders')
+Campaign = import('baybe.campaign')
+NCP = baybe.parameters$NumericalContinuousParameter
+#NDP = baybe.parameters$NumericalDiscreteParameter
+TwoPhaseMetaRecommender = baybe.recommenders$TwoPhaseMetaRecommender
+BotorchRecommender = baybe.recommenders$BotorchRecommender
+RandomRecommender = baybe.recommenders$RandomRecommender
+pp.parameters = c(
+  NCP(name = 'ppm.find', bounds = c(2, 20)),
+  NCP(name = 'min_peakwidth', bounds = c(2, 12)),
+  NCP(name = 'max_peakwidth', bounds = c(5, 30)),
+#  NDP(name = 'prefilter_scans', values = as.numeric(3:12)),
+  NCP(name = 'prefilter_scans', bounds = c(3, 12)),
+  NCP(name = 'log_prefilter_intensity', bounds = c(2, 7)),
+#  NCP(name = 'mzdiff', bounds = c(-0.01, 0.01)),
+  NCP(name = 'log_noise', bounds = c(2, 5))
+)
+#refine.parameters = c(
+#  NCP(name = 'expandRt', bounds = c(0, 10)),
+#  NCP(name = 'expandMz', bounds = c(0, 0.01)),
+#  NCP(name = 'minProp', bounds = c(0, 1))
+#)
+beta.parameters = c(
+  NCP(name = 'cor_threshold', bounds = c(0, 0.99)),
+  NCP(name = 'snr_threshold', bounds = c(0, 8))
+)
+group.parameters = c(
+#  NCP(name = 'bw', bounds = c(0.5, 15)),
+  NCP(name = 'log_bw', bounds = c(-1.3, 1.2)),
+#  NCP(name = 'binSize', bounds = c(0.002, 0.05)),
+  NCP(name = 'log_binSize', bounds = c(-4, -1.3)),
+#  NCP(name = 'minFraction', bounds = c(0.3, 1.0)),
+  NCP(name = 'ppm.group', bounds = c(0, 20))
+)
+#dratio.parameters = c(
+#  NCP(name = 'filter_threshold', bounds = c(0, 1))
+#)
+
+constraints = c(
+  baybe.constraints$ContinuousLinearConstraint(
+    parameters = c('max_peakwidth', 'min_peakwidth'),
+    operator = '>=',
+    coefficients = c(1, -1),
+    rhs = 1
+  )
+)
+
+searchspace = baybe.searchspace$SearchSpace$from_product(
+  c(
+    pp.parameters, 
+#    refine.parameters, 
+    beta.parameters, 
+    group.parameters
+#    dratio.parameters
+    ), 
+  constraints)
+
+recommender = TwoPhaseMetaRecommender(
+  initial_recommender = RandomRecommender(),
+  recommender = BotorchRecommender(),
+  # docs say either 2(d+1) or 5d to 10d initial points recommended
+  # so 2*15 or 5*14 -- 10*14
+  switch_after = 70L#140L
+)
+
+target = baybe.targets$NumericalTarget(name='feature.score')
+
+objective = baybe.objectives$SingleTargetObjective(target)
+total.campaign = Campaign$Campaign(
+  searchspace = searchspace,
+  objective = objective,
+  recommender = recommender
+)
+
+params = c(total.campaign$searchspace$discrete$parameter_names,
+  total.campaign$searchspace$continuous$parameter_names)
+params = params |> list_c()
+
+plot.progress = function(campaign) {
+  m = campaign$measurements |> as_tibble() |>
+    mutate(run = row_number(), best = cummax(feature.score))
+
+  trace = ggplot(m, aes(run, feature.score)) +
+    geom_point(alpha = 0.5) +
+    geom_step(aes(y = best), colour = 'firebrick') +
+    theme_classic()
+
+  marginals = m |>
+    pivot_longer(all_of(params), names_to = 'param') |>
+    ggplot(aes(value, feature.score, colour = run)) +
+    geom_point() +
+    facet_wrap(~param, scales = 'free_x', nrow = 2) +
+    scale_colour_viridis_c() +
+    theme_classic()
+
+  print(trace / marginals + plot_layout(heights = c(1, 2)))
+}
+
+score.features = function(se, rsd.t = 0.2) {
+  m = assay(se, 'norm_imp')
+  complete = rowSums(is.na(m)) == 0
+  rsd = apply(m[complete, , drop = FALSE], 1, \(x) sd(x) / mean(x))
+  q = pmax(1 - rsd / rsd.t, 0)
+  sum(q)^2 / nrow(se)
+}
+score.grouping = function(XcmsExperiment, spread.t = 2.0, cap = 3) {
+  cp = chromPeaks(XcmsExperiment)
+  fd = featureDefinitions(XcmsExperiment)
+  n.files = length(XcmsExperiment)
+ 
+  if (!nrow(fd)) return(0)
+ 
+  stats = map_dfr(seq_len(nrow(fd)), \(i) {
+    idx = fd$peakidx[[i]]
+    rt = cp[idx, 'rt']
+    smp = cp[idx, 'sample']
+    into = cp[idx, 'into']
+ 
+    # One apex per file. If grouping put two peaks from the same file into
+    # one feature, that's already a sign of over-merging, so keep the
+    # strongest and let the spread term catch the rest.
+    # Check if multiple integrations per sample. Should be 1 per
+    keep = !duplicated(smp[order(-into)])
+    # Take rt from biggest
+    rt = rt[order(-into)][keep]
+    # Use integration for weight
+    w = into[order(-into)][keep]
+ 
+    tibble(
+      n.files.present = length(rt),
+      # intensity-weighted sd of apex times, in seconds
+      spread = if (length(rt) > 1)
+        sqrt(sum(w * (rt - weighted.mean(rt, w))^2) / sum(w)) else 0
+    )
+  })
+ 
+  # complete features only: present in every QC injection
+  complete = stats |> filter(n.files.present == n.files)
+  if (!nrow(complete)) return(0)
+ 
+  # quality weight, on the same nines-style scale as the peak score:
+  # spread of 0 scores `cap`, spread of spread.t scores 0, no negatives.
+  q = pmax(pmin(-log10(pmax(complete$spread, 1e-3) / spread.t), cap), 0)
+ 
+  sum(q)^2 / nrow(stats)
+}
+#score.features(results, 19:22)
+run.iteration = function(campaign, data, batch_size=4L) {
+  recs = campaign$recommend(batch_size = batch_size)
+  recs[, 'prefilter_scans'] = round(recs[, 'prefilter_scans'])
+  print('Running recs:')
+  print(recs)
+  results = future_map(seq_len(nrow(recs)), ~ {
+    tryCatch({
+    # Peak finding
+    peaks.result = findChromPeaks(
+      data,
+      param = CentWaveParam(
+        ppm = recs[.x, 'ppm.find'],
+        peakwidth = c(recs[.x, 'min_peakwidth'], recs[.x, 'max_peakwidth']),
+        snthresh = 0,
+        prefilter = c(recs[.x, 'prefilter_scans'], 10^recs[.x, 'log_prefilter_intensity']),
+        mzdiff = 0.001, #recs[.x, 'mzdiff'],
+        noise = 10^recs[.x, 'log_noise']
+      )
+    )
+    if (!hasChromPeaks(peaks.result)) {
+      print(paste0('peak picking failed for: ', recs[.x, ]))
+      return(fail(recs[.x, ]))
+    }
+    beta.metrics = chromPeakSummary(peaks.result, BetaDistributionParam())
+    bc = beta.metrics[, 'beta_cor']
+    bc = bc[!is.na(bc)]
+    nines = function(r, cap = 3) pmin(-log10(1 - pmax(r, 0)), cap)
+    good.peaks = sum(pmax(nines(bc) - nines(recs[.x, 'cor_threshold']), 0))
+    PPS = good.peaks^2 / (length(bc) + 1)
+#    bind_cols(
+#      recs[.x, ],
+#      'PPS' = PPS
+#    )
+    # Peak refining
+    peaks.merged = refineChromPeaks(peaks.result,
+      MergeNeighboringPeaksParam(
+        expandRt = 1,#recs[.x, 'expandRt'],
+        expandMz = 0, #recs[.x, 'expandMz'],
+        minProp = 0.9#recs[.x, 'minProp']
+      )
+    )
+    # Peak filtering
+    peaks.filtered = filterBeta(peaks.merged, cor.t = recs[.x, 'cor_threshold'],
+      snr.t = recs[.x, 'snr_threshold'])
+    # Peak grouping
+    peaks.grouped = groupChromPeaks(peaks.filtered,
+      PeakDensityParam(
+        binSize = 10^(recs[.x, 'log_binSize']),
+        bw = 10^(recs[.x, 'log_bw']),
+#        minFraction = recs[.x, 'minFraction'],
+        minFraction = 0.5,
+        ppm = recs[.x, 'ppm.group'],
+#        sampleGroups = sampleData(peaks.filtered)$year ## Need to abstract
+        sampleGroups = rep(1, nrow(sampleData(peaks.filtered))) ## for now all qc's one group
+      ))
+    group.score = score.grouping(peaks.grouped)
+    # Peak filling
+    peaks.filled = fillChromPeaks(peaks.grouped, ChromPeakAreaParam())
+    # SummarizedExperiment interfacing
+    results.se = quantify(peaks.filled, method = 'sum', value = 'into', filled = FALSE)
+    assays(results.se)$raw_filled = featureValues(peaks.filled, 
+      method = 'sum', value = 'into', filled = TRUE)
+    # NA imputation
+    tmp = apply(assay(results.se, 'raw_filled'), MARGIN = 1, na_unidis)
+    assays(results.se)$raw_filled_imp = t(tmp)
+    rm(tmp)
+    # Median scaling
+    mdns = apply(assay(results.se, 'raw_filled'), MARGIN = 2, median, na.rm = TRUE)
+    nf_mdn = mdns / median(mdns)
+    assays(results.se)$norm_imp = sweep(
+      assay(results.se, 'raw_filled_imp'), MARGIN = 2, nf_mdn, FUN = '/')
+
+      # DRATIO filtering needs to go in a separate optimizer since it needs non-QC data
+#    # Dratio filtering
+#    filter.dratio = DratioFilter(
+#      threshold = recs[.x, 'filter_threshold'],
+#      qcIndex = is.na(results.se$year), # TODO abstract
+#      studyIndex = !is.na(results.se$year), # TODO abstract
+#      mad = TRUE
+#    )
+#    results.se.filtered = filterFeatures(results.se, filter = filter.dratio,
+#      assay = 'norm_imp')
+
+    # QC metrics for features
+#    feature.scores = score.features(results.se.filtered)
+    feature.scores = score.features(results.se)
+    # make results
+    bind_cols(recs[.x, ], 'PPS' = PPS, 'group.score' = group.score, 'feature.score' = feature.scores)
+  }, error = function(msg) {
+    return(NA)
+  }
+    )
+  }, .options = furrr_options(seed=TRUE)) |> bind_rows()
+  print('Results:')
+  print(results)
+#    # Random feature diagnostic
+#    plotRandFeatures(peaks.filled)
+
+  campaign$add_measurements(results)
+  list(recommendations = recs, measurements = results)
+}
+max.iterations = 200
+plan(multisession, workers = 4)
+tic()
+for (i in seq_len(max.iterations)) {
+  result = run.iteration(total.campaign, qc.data |> filterRt(c(25, 480)), batch_size = 4L)
+  write_csv(as_tibble(total.campaign$measurements), 'campaign_log.csv')
+  writeLines(total.campaign$to_json(), 'campaign_results.json')
+  if (i %% 10 == 0) {
+    plot.progress(total.campaign)
+    plan(sequential); plan(multisession, workers = 4)
+  }
+}
+toc()
+```
+
+```{r}
+total.campaign = total.campaign$from_json('campaign_results.json')
+total.campaign$measurements |> head()
+plot.progress(total.campaign)
+total.campaign$measurements |> arrange(desc(feature.score)) |> head()
+best.settings = total.campaign$measurements |> arrange(desc(feature.score)) |>
+  dplyr::slice(1)
+best.settings
+
+feature.scores = c()
+for(i in 1:5)  {
+best.peaks = findChromPeaks(qc.data |> filterRt(c(25, 480)), CentWaveParam(
+  ppm = 11.21,
+  peakwidth = c(4.447, 5.447),
+  prefilter = c(7, 10^3.1),
+  noise = 10^2.54,
+  mzdiff = 0.001,
+  snthresh = 0
+))
+plotRandomPeaks(best.peaks)
+library(webchem)
+caffeine.cid = webchem::get_cid('caffeine')
+caffeine.mass = webchem::pc_prop(caffeine.cid |> pull(cid), 'MonoisotopicMass')
+caffeine.mz = as.numeric(caffeine.mass$MonoisotopicMass) + 1.00728
+caffeine.mzr = LCMStools::calcPPM(caffeine.mz, 10)
+plotRandomPeaks(best.peaks |> 
+  filterMz(c(caffeine.mzr[1], caffeine.mzr[2])) |> 
+  filterRt(c(180, 250)), n=4)
+
+best.peaks.merged = refineChromPeaks(best.peaks, MergeNeighboringPeaksParam(
+  expandRt = 1,
+  expandMz = 0,
+  minProp = 0.9
+))
+
+plotRandomPeaks(best.peaks.merged |> 
+  filterMz(c(caffeine.mzr[1], caffeine.mzr[2])) |> 
+  filterRt(c(180, 250)), n=4)
+
+best.peaks.filtered = filterBeta(best.peaks.merged, cor.t = 0, snr.t = 4.9427)
+best.peaks.filtered
+plotRandomPeaks(best.peaks.filtered |> 
+  filterMz(c(caffeine.mzr[1], caffeine.mzr[2])) |> 
+  filterRt(c(180, 250)), n=4)
+beta.params = chromPeakSummary(best.peaks.filtered, BetaDistributionParam())
+ggplot(beta.params, aes(x=beta_snr, y = beta_cor)) +
+  geom_point() +
+  theme_classic()
+
+best.peaks.grouped = groupChromPeaks(best.peaks.filtered,
+  PeakDensityParam(
+    binSize = 10^-3.177,
+    bw = 10^-0.14,
+    ppm = 9.81,
+    minFraction = 0.5,
+    sampleGroups = rep(1, nrow(sampleData(best.peaks.filtered)))
+  ))
+group.score = score.grouping(best.peaks.grouped)
+group.score
+best.peaks.filled = fillChromPeaks(best.peaks.grouped, ChromPeakAreaParam())
+
+plotRandFeatures(best.peaks.filled)
+best.results.se = quantify(best.peaks.filled, method = 'sum', value = 'into', filled = FALSE) 
+assays(best.results.se)$raw_filled = featureValues(best.peaks.filled, method = 'sum',
+  value  = 'into', filled = TRUE)
+tmp = apply(assay(best.results.se, 'raw_filled'), MARGIN = 1, na_unidis)
+assays(best.results.se)$raw_filled_imp = t(tmp)
+rm(tmp)
+
+mdns = apply(assay(best.results.se, 'raw_filled'), MARGIN = 2, median, na.rm = TRUE)
+nf_mdn = mdns / median(mdns)
+assays(best.results.se)$norm_imp = sweep(
+  assay(best.results.se, 'raw_filled_imp'), MARGIN = 2, nf_mdn, FUN = '/')
+
+feature.score = score.features(best.results.se)
+feature.scores = c(feature.scores, feature.score)
+}
+feature.scores
+```
+Figure 6: comparison against defaults and against single-stage optimization
+Feature counts, QC RSD distributions, and peak quality distributions for: xcms defaults, hand-tuned parameters, peak-detection-only optimization, and end-to-end optimization. [Not yet run — this is the results claim.]
+
+```{r}
+
+```
+
+bootstrap random iterations
+```{r}
+m = read_csv('campaign_log.csv')
+rand = m$feature.score[1:170]          # the random phase
+
+boot = map_dfr(seq(10, 800, by = 10), \(k) {
+  best = replicate(1000, max(sample(rand, k, replace = TRUE)))
+  tibble(k = k, med = median(best),
+         lo = quantile(best, 0.05), hi = quantile(best, 0.95))
+})
+
+bo = tibble(k = seq_len(nrow(m)), best = cummax(m$feature.score))
+
+ggplot(boot, aes(k)) +
+  geom_ribbon(aes(ymin = lo, ymax = hi), alpha = 0.2) +
+  geom_line(aes(y = med)) +
+  geom_line(data = bo, aes(y = best), colour = 'firebrick') +
+  theme_classic()
+```
+
+messing around with an edge ratio quality metric
+```{r}
+.get_beta_values <- function(intensity, rtime = seq_along(intensity),
+                             skews=c(3, 3.5, 4, 4.5, 5), zero.rm = TRUE){
+  if (zero.rm) {
+    ## remove 0 or NA intensities
+    keep <- which(intensity > 0)
+    rtime <- rtime[keep]
+    intensity <- intensity[keep]
+  }
+  if (length(intensity) < 5) {
+    best_cor <- NA
+    beta_snr <- NA
+  } else {
+    beta_sequence <- rep(xcms:::.scale_zero_one(rtime), each = length(skews))
+    beta_vals <- t(matrix(dbeta(beta_sequence, shape1 = skews, shape2 = 5),
+                          nrow = length(skews)))
+    # matplot(beta_vals)
+    beta_cors <- cor(intensity, beta_vals)
+    best_cor <- max(beta_cors)
+    best_curve <- beta_vals[, which.max(beta_cors)]
+    noise_level <- sd(diff(xcms:::.scale_zero_one(best_curve) -
+                           xcms:::.scale_zero_one(intensity)))
+    beta_snr <- log10(max(intensity) / noise_level)
+  }
+  c(best_cor = best_cor, beta_snr = beta_snr)
+}
+.chrom_peak_quality <- function(x, rt, peakArea, ...) {
+  res <- matrix(NA_real_, ncol = 3L, nrow = nrow(peakArea))
+  rownames(res) <- rownames(peakArea)
+  colnames(res) <- c("beta_cor","beta_snr", "edge_ratio")
+  for (i in seq_len(nrow(res))) {
+    rtr <- peakArea[i, c("rtmin", "rtmax")]
+    keep <- which(MsCoreUtils::between(rt, rtr))
+    if (length(keep)) {
+      xsub <- lapply(x[keep], xcms:::.pmat_filter_mz,
+                     mzr = peakArea[i, c("mzmin", "mzmax")])
+      nr <- vapply(xsub, nrow, NA_integer_)
+      ints <- vapply(xsub[nr > 0], function(z) sum(z[, "intensity"]), NA_real_)
+      res[i, c("beta_cor", "beta_snr")] <- .get_beta_values(
+          ints,
+          rt[keep][nr > 0])
+      if (length(ints) > 3) {
+        base <- min(ints)
+        res[i, "edge_ratio"] <- (min(ints[1], ints[length(ints)]) - base) / (max(ints) - base)
+        }
+      }
+    }
+  res
+}
+
+peaks.test = chromPeaks(best.peaks.filled, msLevel = 1L)
+f = factor(peaks.test[, 'sample'], seq_along(best.peaks.filled))
+pal <- split.data.frame(peaks.test[, c('mzmin', 'mzmax', 'rtmin', 'rtmax')], f)
+names(pal) <- seq_along(pal)
+q.test <- xcms:::.xmse_integrate_chrom_peaks(
+  best.peaks.filled, pal = pal, intFun = .chrom_peak_quality, msLevel = 1L,
+  BPPARAM = SerialParam()
+)
+calcQMetrics = function(x) {
+  xcms:::.xmse_integrate_chrom_peaks(
+    x, pal = pal, intFun = .chrom_peak_quality, msLevel = 1L, BPPARAM = SerialParam()
+  )
+}
+q.test |> head()
+ggplot(q.test, aes(beta_cor, edge_ratio)) +
+  geom_point(alpha = 0.2) +
+  theme_classic()
+ggplot(q.test, aes(beta_snr, edge_ratio)) +
+  geom_point(alpha = 0.2) +
+  theme_classic()
+
+q.test |> as_tibble() |>
+  summarise(
+    cor_only = sum(beta_cor > 0.9, na.rm = TRUE),
+    both = sum(beta_cor > 0.9 & edge_ratio < 0.2, na.rm = TRUE)
+  )
+
+filterBeta = function(object, cor.t=0.85, snr.t = 0, edge.t = 0.3) {
+  q.scores <- xcms:::.xmse_integrate_chrom_peaks(
+  best.peaks.filled, pal = pal, intFun = .chrom_peak_quality, msLevel = 1L,
+  BPPARAM = SerialParam()
+)
+  good.peaks = which(q.scores[,'beta_cor'] > cor.t & q.scores[,'beta_snr'] > snr.t & q.scores > edge.t)
+#  good.peaks = which(chromPeakSummary(object, BetaDistributionParam())[,'beta_cor'] > t )
+  filterChromPeaks(object, keep = good.peaks)
+}
+
+#q.test.filter = q.test |> filterBeta(cor.t=0.9, edge.t = 0.3)
+
+q.peaks.filtered = q.test |> as.data.frame() |>
+  dplyr::filter(edge_ratio > 0.3 & beta_cor > 0.9)
+q.peaks.filtered |> nrow()
+q.peaks.filtered |> head()
+plotChromPeak = function(x, id, deltaRt = 30, q_metrics = TRUE) {
+  cp <- chromPeaks(x)
+  p <- cp[id, ]
+  if(q_metrics == TRUE) {
+    q.scores = calcQMetrics(x)[id, ]
+  }
+  chr <- x |>
+    filterFile(as.integer(p['sample'])) |>
+    filterRt(c(p['rtmin'] - deltaRt, p['rtmax'] + deltaRt)) |>
+    filterMz(c(p['mzmin'], p['mzmax'])) |>
+    chromatogram()
+  plot(chr, main = sprintf('%s: %.4f m/z, %.1f s', id, p['mz'], p['rt']),
+    sub = sprintf('beta_cor: %.3f, beta_snr: %.3f, edge_ratio: %.3f', q.scores['beta_cor'],
+    q.scores['beta_snr'], q.scores['edge_ratio']))
+}
+par(mfrow=c(3,3))
+test.cps = sample(rownames(q.peaks.filtered), 9)
+test.cps
+test.cps[7]
+chromPeaks(best.peaks.filled)[test.cps[7],]
+chromPeaks(best.peaks.filled)['CP68906',]
+walk(test.cps, ~ plotChromPeak(best.peaks.filled, .x))
+
+q.peaks = calcQMetrics(best.peaks.filled)
+par(mfrow=c(3,3))
+walk(test.cps, ~ plotChromPeak(best.peaks.filled, .x))
+
+q.peaks.refiltered = q.test |> as.data.frame() |>
+  dplyr::filter(edge_ratio > 0.3 & beta_cor > 0.9)
+q.peaks.refiltered
+test.cps = rownames(q.peaks.refiltered)
+walk(test.cps, ~ plotChromPeak(best.peaks.filled, .x))
+```
+
+Bootstrapping approach with one rough run
+```{r}
+# Diagnostic for estimate.bounds(): shows the width distribution with the
+# proposed cutoffs marked, and plots a real peak from each region so you can
+# see what you'd be including or excluding.
+
+plot.width.bounds = function(data, n.files = 1, n.examples = 3,
+                             beta.t = 0.9, deltaRt = 15) {
+
+  d = data |> filterFile(seq_len(n.files))
+
+  p = findChromPeaks(d, CentWaveParam(
+    ppm = 25, peakwidth = c(2, 60), snthresh = 0,
+    prefilter = c(3, 1e4), noise = 1e3, mzdiff = 0.001,
+    verboseColumns = TRUE))
+
+  q  = chromPeakSummary(p, BetaDistributionParam())
+  cp = chromPeaks(p)
+
+#  good   = which(q[, 'beta_cor'] > beta.t & !is.na(q[, 'beta_cor']))
+  good   = which(q[, 'beta_cor'] > beta.t & !is.na(q[, 'beta_cor']) &
+    (cp[, 'lmax'] - cp[, 'lmin'] + 1) >= 5)
+  widths = cp[good, 'rtmax'] - cp[good, 'rtmin']
+
+  qs = quantile(widths, c(0.05, 0.5, 0.95))
+  cat(sprintf('%d peaks above beta_cor %.2f\n', length(good), beta.t))
+  cat(sprintf('width: 5%% = %.1f s, median = %.1f s, 95%% = %.1f s\n', qs[1], qs[2], qs[3]))
+  cat(sprintf('proposed bounds: min_peakwidth %.1f, max_peakwidth %.1f\n\n',
+              qs[1], qs[3] * 2))
+
+  # --- layout: histogram across the top, example peaks underneath ----------
+  layout(matrix(c(rep(1, n.examples), 2:(n.examples * 3 + 1)),
+                nrow = 4, byrow = TRUE))
+  par(mar = c(4, 4, 2, 1))
+
+  hist(widths, breaks = 60, col = 'grey80', border = 'white',
+       xlab = 'peak width at base (s)', main = 'width distribution')
+  abline(v = qs, col = c('firebrick', 'black', 'firebrick'), lwd = 2,
+         lty = c(2, 1, 2))
+  legend('topright', bty = 'n', lwd = 2, lty = c(2, 1, 2),
+         col = c('firebrick', 'black', 'firebrick'),
+         legend = sprintf(c('5%%: %.1f s', 'median: %.1f s', '95%%: %.1f s'), qs))
+
+  # --- example peaks from the narrow, middle and wide ends ----------------
+  show.peaks = function(idx, label) {
+    for (k in idx) {
+      pk = cp[k, ]
+      pf = p |> filterFile(as.integer(pk['sample']))
+      rt.all = range(rtime(pf))
+      rtr = c(max(pk['rtmin'] - deltaRt, rt.all[1]),
+        min(pk['rtmax'] + deltaRt, rt.all[2]))
+      chr = suppressMessages(
+        pf |>
+          filterRt(rtr) |>
+          filterMz(c(pk['mzmin'], pk['mzmax'])) |>
+          chromatogram())
+      plot(chr, main = sprintf('%s | %.1f s wide', label,
+                               pk['rtmax'] - pk['rtmin']),
+           sub = sprintf('beta_cor %.3f', q[k, 'beta_cor']))
+    }
+  }
+
+  o = good[order(widths)]
+  n = length(o)
+  show.peaks(head(o, n.examples), 'narrowest')
+  show.peaks(o[round(n/2) + seq_len(n.examples) - 1], 'median')
+  show.peaks(tail(o, n.examples), 'widest')
+
+  layout(1)
+  invisible(list(widths = widths, quantiles = qs,
+                 min_peakwidth = unname(qs[1]),
+                 max_peakwidth = unname(qs[3]) * 2))
+}
+plot.width.bounds(qc.data |> filterRt(c(25, 480)), beta.t = 0.95)
+
+estimate.bounds = function(data, n.files = 1) {
+  d <- data |> filterFile(seq_len(n.files))
+
+  # See if these can be tuned per instrument
+  p <- findChromPeaks(d, CentWaveParam(
+    ppm = 25, 
+    peakwidth = c(2, 60), 
+    snthresh = 0,
+    prefilter = c(3, 1e4),
+    noise = 1e3,
+    mzdiff = 0.001
+  ))
+
+  q <- chromPeakSummary(p, BetaDistributionParam())
+  good <- q[, 'beta_cor'] > 0.9 & !is.na(q[, 'beta_cor'])
+  widths <- chromPeaks(p)[good, 'rtmax'] - chromPeaks(p)[good, 'rtmin']
+
+  list(
+    min_peakwidth = unname(quantile(widths, 0.05)),
+    max_peakwidth = unname(quantile(widths, 0.95)) * 2,
+    width.median = median(widths)
+  )
+}
+
+plot.width.bounds(qc.data)
+
+plot.width.bounds(qc.data |> filterRt(c(25, 480)))
+estimate.bounds(qc.data |> filterRt(c(25, 480)))
+
+plot.width.bounds(qc.data |> filterRt(c(25, 480)), beta.t = 0.95)
+
+test.peaks = findChromPeaks(qc.data |> filterRt(c(25, 480)),
+  CentWaveParam(
+    ppm = 25, peakwidth = c(2, 60), snthresh = 0,
+    prefilter = c(3, 1e4), noise = 1e3, mzdiff = 0.001,
+    verboseColumns = TRUE
+  ))
+chromPeaks(test.peaks) |> colnames()
+chromPeaks(test.peaks) |> head()
+chromPeaks(test.peaks) |> tail()
+
+max.peakwidth.bounds = 
+```
+Optimizer with max peakwidth bounds
+```{r}
+library(SummarizedExperiment)
+#library(ropls)
+library(ggplot2)
+library(readr)
+library(patchwork)
+library(tidyr)
+qc.data = pos.data |> filterFile(which(is.na(sampleData(pos.data)$year)))
+
+na_unidis = function(x) {
+  na = is.na(x)
+  if (any(na)) {
+    min = min(x, na.rm = TRUE)
+    x[na] = runif(sum(na), min = min/2, max = min)
+  }
+  x
+}
+
+filterBeta = function(object, cor.t=0.85, snr.t = 0) {
+  beta.scores = chromPeakSummary(object, BetaDistributionParam())
+  good.peaks = which(beta.scores[,'beta_cor'] > cor.t & beta.scores[,'beta_snr'] > snr.t)
+#  good.peaks = which(chromPeakSummary(object, BetaDistributionParam())[,'beta_cor'] > t )
+  filterChromPeaks(object, keep = good.peaks)
+}
+
+baybe = import('baybe')
+torch = import('torch')
+baybe.parameters = import('baybe.parameters')
+baybe.constraints = import('baybe.constraints')
+baybe.searchspace = import('baybe.searchspace')
+baybe.targets = import('baybe.targets')
+baybe.objectives = import('baybe.objectives')
+baybe.recommenders = import('baybe.recommenders')
+Campaign = import('baybe.campaign')
+NCP = baybe.parameters$NumericalContinuousParameter
+#NDP = baybe.parameters$NumericalDiscreteParameter
+TwoPhaseMetaRecommender = baybe.recommenders$TwoPhaseMetaRecommender
+BotorchRecommender = baybe.recommenders$BotorchRecommender
+RandomRecommender = baybe.recommenders$RandomRecommender
+pp.parameters = c(
+  NCP(name = 'ppm.find', bounds = c(2, 20)),
+  NCP(name = 'min_peakwidth', bounds = c(2, 6)),
+  NCP(name = 'max_peakwidth', bounds = c(10, 20)),
+#  NDP(name = 'prefilter_scans', values = as.numeric(3:12)),
+  NCP(name = 'prefilter_scans', bounds = c(3, 12)),
+  NCP(name = 'log_prefilter_intensity', bounds = c(2, 7)),
+#  NCP(name = 'mzdiff', bounds = c(-0.01, 0.01)),
+  NCP(name = 'log_noise', bounds = c(2, 5))
+)
+#refine.parameters = c(
+#  NCP(name = 'expandRt', bounds = c(0, 10)),
+#  NCP(name = 'expandMz', bounds = c(0, 0.01)),
+#  NCP(name = 'minProp', bounds = c(0, 1))
+#)
+beta.parameters = c(
+  NCP(name = 'cor_threshold', bounds = c(0, 0.999)),
+  NCP(name = 'snr_threshold', bounds = c(0, 8))
+)
+group.parameters = c(
+#  NCP(name = 'bw', bounds = c(0.5, 15)),
+  NCP(name = 'log_bw', bounds = c(-1.3, 1.2)),
+#  NCP(name = 'binSize', bounds = c(0.002, 0.05)),
+  NCP(name = 'log_binSize', bounds = c(-4, -1.3)),
+#  NCP(name = 'minFraction', bounds = c(0.3, 1.0)),
+  NCP(name = 'ppm.group', bounds = c(0, 20))
+)
+#dratio.parameters = c(
+#  NCP(name = 'filter_threshold', bounds = c(0, 1))
+#)
+
+constraints = c(
+  baybe.constraints$ContinuousLinearConstraint(
+    parameters = c('max_peakwidth', 'min_peakwidth'),
+    operator = '>=',
+    coefficients = c(1, -1),
+    rhs = 1
+  )
+)
+
+searchspace = baybe.searchspace$SearchSpace$from_product(
+  c(
+    pp.parameters, 
+#    refine.parameters, 
+    beta.parameters, 
+    group.parameters
+#    dratio.parameters
+    ), 
+  constraints)
+
+recommender = TwoPhaseMetaRecommender(
+  initial_recommender = RandomRecommender(),
+  recommender = BotorchRecommender(),
+  # docs say either 2(d+1) or 5d to 10d initial points recommended
+  # so 2*15 or 5*14 -- 10*14
+  switch_after = 70L#140L
+)
+
+target = baybe.targets$NumericalTarget(name='feature.score')
+
+objective = baybe.objectives$SingleTargetObjective(target)
+total.campaign = Campaign$Campaign(
+  searchspace = searchspace,
+  objective = objective,
+  recommender = recommender
+)
+
+params = c(total.campaign$searchspace$discrete$parameter_names,
+  total.campaign$searchspace$continuous$parameter_names)
+params = params |> list_c()
+
+plot.progress = function(campaign) {
+  m = campaign$measurements |> as_tibble() |>
+    mutate(run = row_number(), best = cummax(feature.score))
+
+  trace = ggplot(m, aes(run, feature.score)) +
+    geom_point(alpha = 0.5) +
+    geom_step(aes(y = best), colour = 'firebrick') +
+    theme_classic()
+
+  marginals = m |>
+    pivot_longer(all_of(params), names_to = 'param') |>
+    ggplot(aes(value, feature.score, colour = run)) +
+    geom_point() +
+    facet_wrap(~param, scales = 'free_x', nrow = 2) +
+    scale_colour_viridis_c() +
+    theme_classic()
+
+  print(trace / marginals + plot_layout(heights = c(1, 2)))
+}
+
+score.features = function(se, rsd.t = 0.2) {
+  m = assay(se, 'norm_imp')
+  complete = rowSums(is.na(m)) == 0
+  rsd = apply(m[complete, , drop = FALSE], 1, \(x) sd(x) / mean(x))
+  q = pmax(1 - rsd / rsd.t, 0)
+  sum(q)^2 / nrow(se)
+}
+score.grouping = function(XcmsExperiment, spread.t = 2.0, cap = 3) {
+  cp = chromPeaks(XcmsExperiment)
+  fd = featureDefinitions(XcmsExperiment)
+  n.files = length(XcmsExperiment)
+ 
+  if (!nrow(fd)) return(0)
+ 
+  stats = map_dfr(seq_len(nrow(fd)), \(i) {
+    idx = fd$peakidx[[i]]
+    rt = cp[idx, 'rt']
+    smp = cp[idx, 'sample']
+    into = cp[idx, 'into']
+ 
+    # One apex per file. If grouping put two peaks from the same file into
+    # one feature, that's already a sign of over-merging, so keep the
+    # strongest and let the spread term catch the rest.
+    # Check if multiple integrations per sample. Should be 1 per
+    keep = !duplicated(smp[order(-into)])
+    # Take rt from biggest
+    rt = rt[order(-into)][keep]
+    # Use integration for weight
+    w = into[order(-into)][keep]
+ 
+    tibble(
+      n.files.present = length(rt),
+      # intensity-weighted sd of apex times, in seconds
+      spread = if (length(rt) > 1)
+        sqrt(sum(w * (rt - weighted.mean(rt, w))^2) / sum(w)) else 0
+    )
+  })
+ 
+  # complete features only: present in every QC injection
+  complete = stats |> filter(n.files.present == n.files)
+  if (!nrow(complete)) return(0)
+ 
+  # quality weight, on the same nines-style scale as the peak score:
+  # spread of 0 scores `cap`, spread of spread.t scores 0, no negatives.
+  q = pmax(pmin(-log10(pmax(complete$spread, 1e-3) / spread.t), cap), 0)
+ 
+  sum(q)^2 / nrow(stats)
+}
+#score.features(results, 19:22)
+run.iteration = function(campaign, data, batch_size=4L) {
+  recs = campaign$recommend(batch_size = batch_size)
+  recs[, 'prefilter_scans'] = round(recs[, 'prefilter_scans'])
+  print('Running recs:')
+  print(recs)
+  results = future_map(seq_len(nrow(recs)), ~ {
+    tryCatch({
+    # Peak finding
+    peaks.result = findChromPeaks(
+      data,
+      param = CentWaveParam(
+        ppm = recs[.x, 'ppm.find'],
+        peakwidth = c(recs[.x, 'min_peakwidth'], recs[.x, 'max_peakwidth']),
+        snthresh = 0,
+        prefilter = c(recs[.x, 'prefilter_scans'], 10^recs[.x, 'log_prefilter_intensity']),
+        mzdiff = 0.001, #recs[.x, 'mzdiff'],
+        noise = 10^recs[.x, 'log_noise']
+      )
+    )
+    if (!hasChromPeaks(peaks.result)) {
+      print(paste0('peak picking failed for: ', recs[.x, ]))
+      return(fail(recs[.x, ]))
+    }
+    beta.metrics = chromPeakSummary(peaks.result, BetaDistributionParam())
+    bc = beta.metrics[, 'beta_cor']
+    bc = bc[!is.na(bc)]
+    nines = function(r, cap = 3) pmin(-log10(1 - pmax(r, 0)), cap)
+    good.peaks = sum(pmax(nines(bc) - nines(recs[.x, 'cor_threshold']), 0))
+    PPS = good.peaks^2 / (length(bc) + 1)
+#    bind_cols(
+#      recs[.x, ],
+#      'PPS' = PPS
+#    )
+    # Peak refining
+    peaks.merged = refineChromPeaks(peaks.result,
+      MergeNeighboringPeaksParam(
+        expandRt = 1,#recs[.x, 'expandRt'],
+        expandMz = 0, #recs[.x, 'expandMz'],
+        minProp = 0.9#recs[.x, 'minProp']
+      )
+    )
+    # Peak filtering
+    peaks.filtered = filterBeta(peaks.merged, cor.t = recs[.x, 'cor_threshold'],
+      snr.t = recs[.x, 'snr_threshold'])
+    # Peak grouping
+    peaks.grouped = groupChromPeaks(peaks.filtered,
+      PeakDensityParam(
+        binSize = 10^(recs[.x, 'log_binSize']),
+        bw = 10^(recs[.x, 'log_bw']),
+#        minFraction = recs[.x, 'minFraction'],
+        minFraction = 0.5,
+        ppm = recs[.x, 'ppm.group'],
+#        sampleGroups = sampleData(peaks.filtered)$year ## Need to abstract
+        sampleGroups = rep(1, nrow(sampleData(peaks.filtered))) ## for now all qc's one group
+      ))
+    group.score = score.grouping(peaks.grouped)
+    # Peak filling
+    peaks.filled = fillChromPeaks(peaks.grouped, ChromPeakAreaParam())
+    # SummarizedExperiment interfacing
+    results.se = quantify(peaks.filled, method = 'sum', value = 'into', filled = FALSE)
+    assays(results.se)$raw_filled = featureValues(peaks.filled, 
+      method = 'sum', value = 'into', filled = TRUE)
+    # NA imputation
+    tmp = apply(assay(results.se, 'raw_filled'), MARGIN = 1, na_unidis)
+    assays(results.se)$raw_filled_imp = t(tmp)
+    rm(tmp)
+    # Median scaling
+    mdns = apply(assay(results.se, 'raw_filled'), MARGIN = 2, median, na.rm = TRUE)
+    nf_mdn = mdns / median(mdns)
+    assays(results.se)$norm_imp = sweep(
+      assay(results.se, 'raw_filled_imp'), MARGIN = 2, nf_mdn, FUN = '/')
+
+      # DRATIO filtering needs to go in a separate optimizer since it needs non-QC data
+#    # Dratio filtering
+#    filter.dratio = DratioFilter(
+#      threshold = recs[.x, 'filter_threshold'],
+#      qcIndex = is.na(results.se$year), # TODO abstract
+#      studyIndex = !is.na(results.se$year), # TODO abstract
+#      mad = TRUE
+#    )
+#    results.se.filtered = filterFeatures(results.se, filter = filter.dratio,
+#      assay = 'norm_imp')
+
+    # QC metrics for features
+#    feature.scores = score.features(results.se.filtered)
+    feature.scores = score.features(results.se)
+    # make results
+    bind_cols(recs[.x, ], 'PPS' = PPS, 'group.score' = group.score, 'feature.score' = feature.scores)
+  }, error = function(msg) {
+    return(NA)
+  }
+    )
+  }, .options = furrr_options(seed=TRUE)) |> bind_rows()
+  print('Results:')
+  print(results)
+#    # Random feature diagnostic
+#    plotRandFeatures(peaks.filled)
+
+  campaign$add_measurements(results)
+  list(recommendations = recs, measurements = results)
+}
+max.iterations = 200
+plan(multisession, workers = 4)
+tic()
+for (i in seq_len(max.iterations)) {
+  result = run.iteration(total.campaign, qc.data |> filterRt(c(25, 480)), batch_size = 4L)
+  write_csv(as_tibble(total.campaign$measurements), 'campaign_log.csv')
+  writeLines(total.campaign$to_json(), 'campaign_results.json')
+  if (i %% 10 == 0) {
+    plot.progress(total.campaign)
+    plan(sequential); plan(multisession, workers = 4)
+  }
+}
+toc()
+
+save.image('20261001.RData')
+```
+Need to check if specifying rt window changes optimizer results
+it do
+
+Going back to peak picking optimization first
+
+max_peakwidth doesn't control saturated peak integration
+need to monkey patch with merging peaks
+
+Check if changing max_peakwidth at 10, 20, 40, and 60 affects score and
+peak counts before and after merging
+```{r}
+campaign = Campaign$Campaign(
+  searchspace = searchspace,
+  objective = objective,
+  recommender = recommender
+)
+last.campaign = campaign$from_json('rand_campaign_results_seed_3_L_60_20261007_0214.json')
+best.params = last.campaign$measurements |> arrange(desc(PPS)) |> dplyr::slice(1)
+
+scoreBeta = function(beta_cor, threshold = 0.85, cap = 3) {
+  nines = function(r) pmin(-log10(1 - pmax(r, 0)), cap)
+#  nines = pmin(-log10(1 - pmax(beta_cor, 0)), cap)
+  pmax(nines(beta_cor) - nines(threshold), 0)
+}
+
+results.df = tibble()
+for (i in c(10, 30, 40, 60)) {
+  peaks.result = findChromPeaks(qc.data,
+    CentWaveParam(
+      ppm = best.params$ppm.find,
+      peakwidth = c(best.params$min_peakwidth, i),
+      snthresh = 0,
+      prefilter = c(best.params$prefilter_scans, 10^best.params$log_prefilter_intensity),
+      mzdiff = 0.001,
+      noise = 10^best.params$log_noise
+    ))
+  
+  beta.metrics = chromPeakSummary(peaks.result, BetaDistributionParam())
+  bc = beta.metrics[, 'beta_cor']
+  bc[is.na(bc)] = 0 # penalizes NAs (peaks under 5 scans for beta calcs)
+  peak.scores = scoreBeta(bc, threshold = beta_cor.threshold)
+
+  # Merge and add post metrics
+  peaks.result = refineChromPeaks(peaks.result,
+    MergeNeighboringPeaksParam(expandRt = 1, expandMz = 0, minProp = 0.9)
+  )
+  beta.metrics.after = chromPeakSummary(peaks.result, BetaDistributionParam())
+  bc.after = beta.metrics.after[, 'beta_cor']
+  bc.after[is.na(bc.after)] = 0
+  peak.scores.after = scoreBeta(bc.after, threshold = beta_cor.threshold)
+
+  results.df = bind_rows(results.df, tibble(
+    max_peakwidth = i, 
+    npeaks.before = length(bc),
+    good.peaks.before = sum(bc > beta_cor.threshold),
+    PPS.before = sum(peak.scores)^2 / (length(bc) + 1),
+    npeaks.after = length(bc.after),
+    good.peaks.after = sum(bc.after > beta_cor.threshold),
+    PPS.after = sum(peak.scores.after)^2 / (length(bc.after) + 1)
+  ))
+}
+results.df
+write_csv(results.df, 'max_peakwidth_test_results.csv')
+View(results.df)
+ggplot(results.df, aes(max_peakwidth)) +
+  geom_line(aes(y = PPS.before), color = 'firebrick') +
+  geom_line(aes(y = PPS.after), color = 'steelblue') +
+  theme_classic()
+
+caffeine.mz
+plotCaffeine = function(data, rt = c(200, 250), ppm = 10, facet = FALSE) {
+  caffeine.mz = 195.0877
+  caffeine.mzr = LCMStools::calcPPM(caffeine.mz, ppm)
+  chr = chromatogram(data, mz = caffeine.mzr, rt = rt)
+  if (!facet) return (plot(chr))
+
+  n = ncol(chr)
+  init.par = par(mfrow = c(round(sqrt(n)), ceiling(sqrt(n))))
+  on.exit(par(init.par))
+  for (i in seq_len(n)) plot(chr[1, i], main = colnames(chr)[i])
+}
+
+merge.peaks.test = findChromPeaks(qc.data,
+  CentWaveParam(
+    ppm = best.params$ppm.find,
+    peakwidth = c(best.params$min_peakwidth, 10),
+    snthresh = 0,
+    prefilter = c(best.params$prefilter_scans, 10^best.params$log_prefilter_intensity),
+    mzdiff = 0.001,
+    noise = 10^best.params$log_noise
+  ))
+plotCaffeine(merge.peaks.test, facet = TRUE)
+chromPeakSummary()
+caffeine.mzr
+beta = chromPeakSummary(merge.peaks.test, BetaDistributionParam())
+cp = chromPeaks(merge.peaks.test, mz = caffeine.mzr, rt = c(200, 250))
+cp.before = cbind(cp[, c('sample', 'rt', 'rtmin', 'rtmax', 'into')], beta[rownames(cp), , drop=FALSE])
+
+merge.peaks.test.merged = refineChromPeaks(merge.peaks.test,
+  MergeNeighboringPeaksParam(
+    expandRt = 1,
+    expandMz = 0,
+    minProp = 0.9
+  )
+)
+plotCaffeine(merge.peaks.test.merged, facet = TRUE)
+beta = chromPeakSummary(merge.peaks.test.merged, BetaDistributionParam())
+cp = chromPeaks(merge.peaks.test.merged, mz = caffeine.mzr, rt = c(200, 250))
+cp.after = cbind(cp[, c('sample', 'rt', 'rtmin', 'rtmax', 'into')], beta[rownames(cp), , drop=FALSE])
+
+cp.before
+cp.after
+```
+Test why peaks go missing
+```{r}
+missing.peaks.1 = findChromPeaks(qc.data,
+  CentWaveParam(
+    ppm = best.params$ppm,
+    peakwidth = c(best.params$min_peakwidth, best.params$max_peakwidth),
+    prefilter = c(3, 1.35*10^6),
+    mzdiff = 0.001,
+    noise = 10^best.params$log_noise,
+    snthresh = 0
+  ))
+missing.peaks.1
+
+
+missing.peaks.2 = findChromPeaks(qc.data,
+  CentWaveParam(
+    ppm = best.params$ppm,
+    peakwidth = c(best.params$min_peakwidth, best.params$max_peakwidth),
+    prefilter = c(best.params$prefilter_scans, 10^4.1),
+    mzdiff = 0.001,
+    noise = 10^best.params$log_noise,
+    snthresh = 0
+  ))
+missing.peaks.2
+saveRDS(missing.peaks.2, 'missing_peaks_low_prefilter.rds')
+
+missing.peaks = missing.peaks |> refineChromPeaks(MergeNeighboringPeaksParam(
+  expandRt = 1,
+  expandMz = 0,
+  minProp = 0.9
+))
+
+missing.peaks.grouped = groupChromPeaks(missing.peaks.2, PeakDensityParam(
+  binSize = 0.002,
+  bw = 2,
+  minFraction = 0.5,
+  ppm = 9,
+  sampleGroups = rep(1, nrow(sampleData(missing.peaks.2))) ## for now all qc's one group
+))
+```
+centwave peakwidth / scales issue
+```{r}
+caffeine.mzr
+ex.file = pos.files[pos.files |> str_detect('QC01')]
+ex.data = ex.file |> readMsExperiment()
+
+ex.spectra = Spectra(ex.file) |> filterMsLevel(1L) |> filterRt(c(25, 480))
+ms1.table = tibble(
+  rt = rtime(ex.spectra),
+  intensity = map_dbl(as.list(peaksData(ex.spectra)),
+    ~ sum(.x[.x[, 'mz'] >= caffeine.mzr[1] & .x[, 'mz'] <= caffeine.mzr[2], 'intensity']))
+  ) |> 
+  arrange(rt) |>
+  mutate(
+    scan = row_number(),
+    spacing = lead(rt) - rt
+  )
+
+median.spacing = median(ms1.table$spacing, na.rm = TRUE)
+median.spacing
+mean.spacing = mean(ms1.table$spacing, na.rm = TRUE)
+mean.spacing
+
+ex.peaks = ex.data |> filterRt(c(25, 480)) |> findChromPeaks(
+  CentWaveParam(
+    ppm = 7,
+    peakwidth = c(3, 20),
+    mzdiff = 0.001,
+    snthresh = 0,
+    noise = 10^5,
+    prefilter = c(3, 10^6)
+  )
+)
+
+ex.region = ex.peaks |> filterRt(c(190, 240)) |> filterMz(caffeine.mzr)
+half.max = chromPeaks(ex.region) |> 
+  as.data.frame() |> dplyr::slice(1) |> dplyr::pull(maxo) / 2
+half.max
+hgd()
+plot(chromatogram(ex.peaks, mz = caffeine.mzr, rt = c(190, 240)))
+
+ex.chr = chromatogram(ex.peaks, mz = caffeine.mzr, rt = c(190, 240))
+chr = ex.chr[1, 1]
+chr.rt = rtime(chr)
+chr.int = intensity(chr)
+
+half.max = max(chr.int, na.rm = TRUE) / 2
+above = which(chr.int >= half.max)
+width.s = chr.rt[max(above)] - chr.rt[min(above)]
+width.scans = max(above) - min(above) + 1
+
+hgd()
+par(mar = c(4.5, 4.5, 4.5, 1))
+plot(ex.chr, main = '')                      # xcms draws the trace and the detected peaks
+
+rug(chr.rt, ticksize = 0.02)                 # one tick per MS1 scan
+every = seq(1, length(chr.rt), by = 10)
+axis(3, at = chr.rt[every], labels = every - 1)
+mtext('scan number within the window', side = 3, line = 2.5)
+
+segments(chr.rt[min(above)], half.max, chr.rt[max(above)], half.max,
+  lwd = 2, col = 'steelblue')
+text(chr.rt[max(above)], half.max,
+  sprintf('  %.1f s, %d scans', width.s, width.scans), adj = 0)
+
+chromPeaks(ex.chr)                           # the windows xcms shaded, for the caption
+
+ex.chr = chromatogram(ex.peaks, mz = caffeine.mzr, rt = c(190, 240))
+chr = ex.chr[1, 1]
+chr.rt = rtime(chr)
+chr.int = intensity(chr)
+pk = chromPeaks(ex.chr)                 # the windows xcms detected
+
+chr.int[is.na(chr.int)] = 0
+half.max = max(chr.int) / 2
+above = which(chr.int >= half.max)
+
+# where each xcms peak starts and ends, as positions in the trace
+lo = map_int(pk[, 'rtmin'], ~ which.min(abs(chr.rt - .x)))
+hi = map_int(pk[, 'rtmax'], ~ which.min(abs(chr.rt - .x)))
+
+# the time axis centWave works with: scan count times the mean spacing
+assumed.rt = chr.rt[1] + (seq_along(chr.rt) - 1) * mean.spacing
+
+draw.panel = function(x, main) {
+  plot(x, chr.int, type = 'n', xlim = range(c(chr.rt, assumed.rt)),
+    xlab = 'seconds', ylab = 'intensity', main = main)
+  walk2(lo, hi, ~ polygon(c(x[.x], x[.x:.y], x[.y]), c(0, chr.int[.x:.y], 0),
+    col = adjustcolor('steelblue', 0.35), border = NA))
+  segments(x[c(lo, hi)], 0, x[c(lo, hi)], chr.int[c(lo, hi)], col = 'steelblue4')
+  lines(x, chr.int)
+  points(x, chr.int, pch = 16, cex = 0.4)
+  segments(x[min(above)], half.max, x[max(above)], half.max, lwd = 2, col = 'firebrick')
+  text(x[max(above)], half.max, sprintf('  %.1f s', x[max(above)] - x[min(above)]), adj = 0)
+}
+
+#hgd()
+par(mfrow = c(1, 2), mar = c(4.5, 4.5, 3, 1))
+draw.panel(chr.rt, 'Actual retention time')
+draw.panel(assumed.rt, 'Time as centWave counts it')
+
+# MS1 scan spacing figure as a PNG, for embedding in a GitHub issue.
+# Needs ms1.table (rt, intensity, spacing) and mean.spacing from the earlier block,
+# plus ggplot2 and patchwork.
+
+zoom = c(200, 225)   # window around the caffeine peak
+
+p.run = ggplot(ms1.table |> filter(!is.na(spacing)), aes(rt, spacing)) +
+  annotate('rect', xmin = zoom[1], xmax = zoom[2], ymin = -Inf, ymax = Inf,
+    fill = 'steelblue', alpha = 0.15) +
+  geom_line(linewidth = 0.3) +
+  geom_hline(yintercept = mean.spacing, linetype = 'dashed', colour = 'firebrick') +
+  annotate('text', x = 330, y = mean.spacing, vjust = 1.8, colour = 'firebrick', size = 3.2,
+    label = sprintf('mean spacing used by centWave: %.3f s', mean.spacing)) +
+  expand_limits(y = 0) +
+  labs(x = NULL, y = 'MS1 spacing (s)',
+    title = 'Time between MS1 scans across the run (POS_Hh12LWL_QC01)') +
+  theme_classic()
+
+ms1.zoom = ms1.table |> filter(rt >= zoom[1], rt <= zoom[2], !is.na(spacing))
+
+p.zoom = ggplot(ms1.zoom, aes(rt, spacing)) +
+  geom_line(linewidth = 0.3) +
+  geom_point(size = 0.8) +
+  geom_hline(yintercept = mean.spacing, linetype = 'dashed', colour = 'firebrick') +
+  expand_limits(y = 0) +
+  labs(x = NULL, y = 'MS1 spacing (s)',
+    title = 'Shaded region: spacing drops while caffeine elutes') +
+  theme_classic()
+
+p.eic = ggplot(ms1.zoom, aes(rt, intensity)) +
+  geom_line(colour = 'steelblue') +
+  geom_point(size = 0.8, colour = 'steelblue') +
+  labs(x = 'retention time (s)', y = 'intensity',
+    title = 'Caffeine, m/z 195.0877') +
+  theme_classic()
+
+p = p.run / p.zoom / p.eic + plot_layout(heights = c(1.2, 1, 1))
+ggsave('plots/ms1_scan_spacing_QC01.png', p, width = 8, height = 7.5, dpi = 200)
+```
+
+Migraine human plasma data
+```{r}
+mtbls.repo = 'MTBLS13630'
+all.files = mtbls_list_files(mtbls.repo)
+all.files
+mtbls_ftp_path(mtbls.repo)
+
+afiles = mtbls_list_files(mtbls.repo, pattern = '^a_')
+a = read.table(
+  paste0(
+    mtbls_ftp_path(mtbls.repo),
+    afiles[3L]
+  ),
+  header = TRUE,
+  sep = '\t',
+  check.names = FALSE
+)
+ms.files = a[, 'Raw Spectral Data File']
+
+walk(ms.files, ~ download.file(
+  url = paste0(mtbls_ftp_path(mtbls.repo), .x),
+  destfile = paste0('migraine_data/', stringr::str_replace(.x, 'FILES/', '')),
+  method = 'libcurl'
+))
+
+res = curl::multi_download(
+  urls = paste0(sub('^ftp://', 'https://', mtbls_ftp_path(mtbls.repo)), ms.files),
+  destfiles = paste0('migraine_data/', stringr::str_replace(ms.files, 'FILES/', '')),
+  resume = TRUE, progress = TRUE
+)
+res |> dplyr::filter(!success | status_code != 200)
+
+
+study.info
+
+study.info = read.table(paste0(mtbls_ftp_path(mtbls.repo), grep('^a_*_LC-MS_positive_*.txt', all.files)),
+  sep = '\t', header = TRUE, check.names = FALSE)
+#study.info = read.table(paste0(mtbls_ftp_path(mtbls.repo), grep('^a_', all.files, value = TRUE)),
+#    sep = '\t', header = TRUE, check.names = FALSE)
+study.info.m = study.info
+colnames(study.info.m) = make.unique(colnames(study.info.m))
+study.info.m
+study.info.m = study.info.m |>
+  mutate(
+    polarity = str_extract(`Sample Name`, 'POS|NEG'),
+    year = str_extract(`Sample Name`, '\\_\\d+\\_') |> str_replace_all('\\_', '') |> as.numeric()
+  )
+study.info[, c('Raw Spectral Data File', 'Derived Spectral Data File')]
+dir.create('migraine_data')
+if(length(study.info))
+
+```
+
+centwave scales toy
+```{r}
+peakwidth = c(5, 10)
+scantime = c(0.5, 1, 1.5, 2, 2.5, 3, 3.5, 4, 4.5, 5)
+diff(scantime)
+scalerange = round((peakwidth / mean(diff(scantime))) / 2)
+scalerange
+scales = seq(from = scalerange[1], to = scalerange[2], by = 2)
+scales
+scales |> is.vector()
+```

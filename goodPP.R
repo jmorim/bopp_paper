@@ -1,0 +1,175 @@
+source('R/functions_xcms.r')
+source('R/functions_baybe.r')
+library(xcms)
+library(stringr)
+library(dplyr)
+library(MsExperiment)
+library(tictoc)
+library(purrr)
+library(furrr)
+library(readr)
+library(ggplot2)
+library(readr)
+library(patchwork)
+library(tidyr)
+library(httpgd)
+if (interactive()) {
+  hgd()
+}
+
+# Important globals
+beta_cor.threshold <- 0.85
+random.seed = 17L
+max.iterations = 200
+import('baybe.utils.random')$set_random_seed(random.seed)
+rtr = c(25, 480)
+# computational limiting stuff. linux specific
+cores <- 4L
+
+# Handling globals via CLI args
+args = commandArgs(trailingOnly = TRUE)
+ion.mode = if (length(args)) toupper(args[1]) else 'POS'
+stopifnot(ion.mode %in% c('POS', 'NEG'))
+
+# Load files as MsExperiment
+qc.files <- dir(path = '_mzML', pattern = 'QC\\d+\\.mzML$', full.names = TRUE)
+qc.metadata <- data.frame(
+  mode = str_extract(string = qc.files, pattern = '(POS|NEG)'),
+  name = str_extract(string = qc.files, pattern = 'QC\\d+')
+)
+qc.data <- readMsExperiment(spectraFiles = qc.files, sampleData = qc.metadata)
+qc.data = qc.data |> filterRt(rtr)
+
+# Set up campaign variables
+pp.parameters <- c(
+  NCP(name = 'ppm.find', bounds = c(1, 20)),
+  NCP(name = 'min_peakwidth', bounds = c(2, 6)),
+  NCP(name = 'max_peakwidth', bounds = c(3, 30)),
+  NCP(name = 'prefilter_scans', bounds = c(2, 12)),
+  NCP(name = 'log_prefilter_intensity', bounds = c(2, 7)),
+  NCP(name = 'log_noise', bounds = c(2, 6))
+)
+
+pp.campaign = buildCampaign(
+  parameters = pp.parameters,
+  switch_after = 1L
+)
+
+params <- pp.campaign$searchspace$continuous$parameter_names |> unlist()
+
+run.iteration <- function(campaign, data, batch_size = cores) {
+  recs <- campaign$recommend(batch_size = batch_size)
+  recs[, 'prefilter_scans'] <- round(recs[, 'prefilter_scans'])
+  print('Running recs:')
+  print(recs)
+  results <- future_map(
+    seq_len(nrow(recs)),
+    ~ {
+      tryCatch(
+        {
+          inner <- BiocParallel::MulticoreParam(2)
+          # Peak finding
+          peaks.result <- findChromPeaks(
+            data,
+            param = CentWaveParam(
+              ppm = recs[.x, 'ppm.find'],
+              peakwidth = c(
+                recs[.x, 'min_peakwidth'],
+                recs[.x, 'max_peakwidth']
+              ),
+              snthresh = 0,
+              prefilter = c(
+                recs[.x, 'prefilter_scans'],
+                10^recs[.x, 'log_prefilter_intensity']
+              ),
+              mzdiff = 0.001, #recs[.x, 'mzdiff'],
+              noise = 10^recs[.x, 'log_noise']
+            ),
+            BPPARAM = inner
+          )
+          if (!hasChromPeaks(peaks.result)) {
+            print(paste0('peak picking failed for: ', recs[.x, ]))
+            return(bind_cols(
+              recs[.x, ],
+              'npeaks' = 0,
+              'good.peaks' = 0,
+              'PPS' = 0,
+              'message' = 'peak picking failed'
+            ))
+          }
+          beta.metrics <- chromPeakSummary(
+            object = peaks.result,
+            param = BetaDistributionParam(),
+            BPPARAM = inner
+          )
+          bc <- beta.metrics[, 'beta_cor']
+          PPS = ppsFromBeta(bc = bc, threshold = beta_cor.threshold)
+          bind_cols(
+            recs[.x, ],
+            'npeaks' = length(bc),
+            'good.peaks' = sum(coalesce(bc, 0) > beta_cor.threshold),
+            'PPS' = PPS
+          )
+        },
+        error = function(msg) {
+          return(
+            bind_cols(
+              recs[.x, ],
+              'npeaks' = 0,
+              'good.peaks' = 0,
+              'PPS' = 0,
+              'message' = conditionMessage(msg)
+            )
+          )
+        }
+      )
+    },
+    .options = furrr_options(seed = TRUE)
+  ) |>
+    bind_rows()
+  print('Results:')
+  print(results)
+  #    # Random feature diagnostic
+  #    plotRandFeatures(peaks.filled)
+  stopifnot(nrow(results) == nrow(recs))
+  campaign$add_measurements(results)
+  list(recommendations = recs, measurements = results)
+}
+
+ts <- paste0(ion.mode, '_seed', random.seed, '_', format(Sys.time(), '%Y%m%d_%H%M'))
+plan(strategy = multisession, workers = cores / 2)
+tic()
+for (i in seq_len(max.iterations)) {
+  while (mem.mb() < 1000 * 4) {
+    message('waiting for system memory to free up')
+    Sys.sleep(60)
+  } # revisit with more dynamic param
+  ms.data = qc.data[sampleData(qc.data)$mode == ion.mode]
+  result <- run.iteration(
+    campaign = pp.campaign,
+    data = ms.data,
+    batch_size = cores
+  )
+  cat(
+    i,
+    "R: ",
+    round(sum(gc()[, 2]), digits = 1),
+    " MB | RSS: ",
+    round(
+      as.numeric(system(command = "ps -o rss= -p $PPID", intern = TRUE)) / 1024
+    ),
+    " MB\n"
+  )
+  write_csv(
+    as_tibble(pp.campaign$measurements),
+    sprintf("pp_campaign_log_%s.csv", ts)
+  )
+#  writeLines(pp.campaign$to_json(), sprintf("pp_campaign_results_%s.json", ts))
+#  pp.campaign$to_json(sprintf('pp_campaign_results_%s.json', ts), overwrite = TRUE)
+  saveCampaign(pp.campaign, out = sprintf('pp_campaign_results_%s.json', ts), overwrite = TRUE)
+  if (i %% 10 == 0) {
+    plot.progress(pp.campaign)
+    #    plan(sequential); plan(multisession, workers = 4)
+  }
+}
+toc()
