@@ -1,0 +1,937 @@
+---
+title: "Untitled"
+format: html
+---
+
+```{r}
+Sys.setenv(PYTHONNOUSERSITE='1')
+library(reticulate)
+use_condaenv(
+  'baybe',
+  conda = Sys.which('conda'),
+  required = TRUE
+)
+source('R/functions_xcms.r')
+source('R/functions_baybe.r')
+library(xcms)
+library(stringr)
+library(dplyr)
+library(MsExperiment)
+library(MsBackendMetaboLights)
+library(tictoc)
+library(purrr)
+library(furrr)
+library(LCMStools)
+library(colorspace)
+library(readr)
+library(SummarizedExperiment)
+#library(ropls)
+library(ggplot2)
+library(readr)
+library(patchwork)
+library(tidyr)
+library(httpgd)
+hgd()
+baybe = import('baybe')
+torch = import('torch')
+baybe.parameters = import('baybe.parameters')
+baybe.constraints = import('baybe.constraints')
+baybe.searchspace = import('baybe.searchspace')
+baybe.targets = import('baybe.targets')
+baybe.objectives = import('baybe.objectives')
+baybe.recommenders = import('baybe.recommenders')
+Campaign = import('baybe.campaign')
+
+antilog = function(x, base = 10) base^x
+# Globals
+beta_cor.threshold = 0.85
+
+theme.paper = theme_classic(base_size = 9) +
+  theme(
+    strip.background = element_blank(),
+    panel.background = element_rect(fill = 'grey98', color = NA),
+    legend.background = element_blank(),
+    legend.key = element_blank(),
+    legend.text = element_text(size = rel(0.85)),
+    legend.title = element_text(size = rel(0.85))
+    )
+theme_set(theme.paper)
+```
+Figure 0: Flowchart
+```{mermaid}
+flowchart TD
+  data[("LC/MS data")]
+  data --> rand
+  subgraph goodPP
+  direction TB
+  subgraph xcms [xcms]
+    direction TB
+    pp@{ shape: processes, label: findChromPeaks w/ recommendations}
+    betacor@{ shape: processes, label: calculate beta_cor}
+    pp --> betacor
+    done --> downstream[downstream analysis]
+  end
+  subgraph baybe [BayBE]
+    direction TB
+    param[parameters: ppm, peakwidth, prefilter, noise]
+    constraint["constraints: max_peakwidth &ge; min_peakwidth + 1, prefilter_intensity &ge; noise"]
+    searchspace[searchspace]
+    objective[objective: maximize PPS]
+    rand[random recommender]
+    bo[BoTorch recommender]
+    switch{iterations > switch_after?}
+    add[add measurements]
+    campaign[BayBE campaign object]
+    param --> searchspace
+    constraint --> searchspace
+    searchspace --> campaign
+    objective --> campaign
+    campaign --> switch
+    switch -. no .-> rand
+    switch -. yes .-> bo
+  end
+  rand --> pp
+  bo --> pp
+  betacor --> pps[calculate PPS]
+  pps --> max_iterations{budget reached?}
+  max_iterations -. no .-> add
+  add --> campaign
+  max_iterations -. yes .-> done[best settings + saved campaign]
+  end
+```
+```{mermaid}
+flowchart LR
+  setup["campaign setup<br>parameters, bounds, constraints<br>objective: maximize PPS"]
+  data[("LC/MS QC data")]
+  subgraph goodPP
+    direction LR
+    rec["recommend batch<br>(random first, then BoTorch)"]
+    pp@{ shape: processes, label: "findChromPeaks" }
+    bc@{ shape: processes, label: "beta_cor per peak" }
+    pps["PPS"]
+    add["add measurements"]
+    rec --> pp --> bc --> pps --> add --> rec
+  end
+  setup --> rec
+  data --> pp
+  pps -. budget reached .-> done(["best settings + saved campaign"])
+```
+```{mermaid}
+flowchart LR
+  setup["campaign setup<br>parameters, bounds, constraints<br>objective: maximize PPS"]
+  data[("LC/MS QC data")]
+  subgraph baybe [BayBE]
+    direction TB
+    rec["recommend batch<br>(random first, then BoTorch)"]
+    add["add measurements"]
+  end
+  subgraph xcms [xcms]
+    direction TB
+    pp@{ shape: processes, label: "findChromPeaks" }
+    bc@{ shape: processes, label: "beta_cor per peak" }
+  end
+  pps["PPS<br>(goodPP)"]
+  setup --> rec
+  data --> pp
+  rec --> pp --> bc --> pps --> add --> rec
+  pps -. budget reached .-> done(["best settings + saved campaign"])
+```
+```{mermaid}
+flowchart TD
+  data[("LC/MS QC data")]
+  data --> rec
+  subgraph goodPP [goodPP]
+    subgraph baybe [BayBE]
+      direction TD
+      setup["campaign setup<br>parameters, bounds, constraints<br>objective: maximize PPS"]
+      rec["recommend batch<br>(random first, then BoTorch)"]
+      add["add measurements"]
+    end
+    subgraph xcms [xcms]
+      direction TD
+      pp@{ shape: processes, label: "findChromPeaks" }
+      bc@{ shape: processes, label: "beta_cor per peak" }
+    end
+    pps["PPS<br>(goodPP)"]
+    setup --> rec
+    rec --> pp --> bc --> pps --> add --> rec
+    pps -. budget reached .-> done(["best settings + saved campaign"])
+  end
+```
+
+This one looks good:
+```{mermaid}
+%%{init: {"theme": "neutral", "layout": "elk", "themeVariables": {
+  "fontFamily": "Arial",
+  "clusterBkg": "#fffee9"
+  }}}%%
+flowchart LR
+  data[("LC/MS QC data")]
+  subgraph goodPP [goodPP]
+    subgraph baybe [BayBE]
+      setup["campaign setup<br>parameters, bounds, constraints<br>objective: maximize PPS"]
+      rand["random recommender<br>(first batch)"]
+      bo["BoTorch recommender<br>(later batches)"]
+      add["add measurements"]
+    end
+    subgraph xcms [xcms]
+      pp@{ shape: processes, label: "findChromPeaks" }
+      bc@{ shape: processes, label: "beta_cor per peak" }
+    end
+    pps["PPS"]
+  end
+  data --> pp
+  setup --> rand --> pp
+  bo --> pp
+  pp --> bc --> pps --> add --> bo
+  pps -. budget reached .-> done(["best settings + saved campaign"])
+```
+
+Reference from file
+```{mermaid}
+  %%| file: figures/flow/flow.mmd
+```
+
+Figure 1: Failed scores and how each was gamed
+
+Figure 1.5 (PPS): peak points from beta_cor
+```{r}
+nines.trans <- scales::new_transform(
+  'nines',
+  transform = function(x) -log10(1 - x),
+  inverse = function(x) 1 - 10^-x
+)
+fig.pps <- ggplot() +
+  geom_function(fun = ~ scoreBeta(.x), n = 999) +
+  geom_vline(
+    xintercept = c(0.85, 0.999),
+    linetype = 3
+  ) +
+  scale_x_continuous(
+    transform = nines.trans,
+    limits = c(0.5, 0.9999),
+    breaks = c(0.5, 0.85, 0.9, 0.99, 0.999, 0.9999),
+    labels = as.character
+  ) +
+  labs(
+    x = 'beta_cor',
+    y = 'Individual peak score'
+  ) +
+  annotate(
+    'text',
+    x = c(0.85, 0.999),
+    y = c(0.5, 2),
+    label = c('beta_cor\nthreshold', 'cap'),
+    hjust = c(1.15, -0.85),
+    size = 9,
+    size.unit = 'pt'
+  )
+ggsave(
+  'figures/pps/bcor.pdf',
+  plot = fig.pps,
+  device = cairo_pdf,
+  width = 7,
+  height = 3.5
+)
+```
+
+Figure 2: Shape score against manual labels ?
+
+Figure 2.5: Basic convergence plots
+```{r}
+convergence.files <- dir(".", pattern = "\\w+constr48\\w+.json")
+convergence.files
+# Filter for POS only while NEG runs
+# convergence.files = convergence.files[convergence.files |> str_detect('POS')]
+campaigns <- map_dfr(convergence.files, ~ {
+  campaign <- loadCampaign(.)
+  measurements <- campaign$measurements
+  bind_cols(
+    mode = str_extract(., "POS|NEG"),
+    seed = str_extract(., "seed\\d+") |> str_replace("seed", ""),
+    measurements
+  )
+})
+# plotProgress(campaigns)
+campaigns |> head()
+campaigns |> tail()
+campaigns <- campaigns |>
+  group_by(seed, mode) |>
+  mutate(
+    evals = row_number(),
+    best = cummax(PPS),
+  ) |>
+  group_by(mode) |>
+  mutate(
+    pc = 100 * PPS / max(PPS), 
+    pc.best = 100 * best / max(PPS),
+    converged = pc.best >= 99
+  ) |>
+  ungroup()
+
+campaigns |> tail()
+campaign.opts = campaigns |>
+  group_by(seed, mode) |> 
+  slice_max(PPS, n = 1, with_ties = FALSE) |>
+  arrange(desc(mode), seed) |>
+  ungroup()
+campaign.opts
+campaign.opts |>
+  mutate(noise = antilog(log_noise))
+campaign.speed = campaigns |>
+  group_by(seed, mode) |>
+  summarize(
+    evals.to.target = if (any(converged)) min(evals[converged]) else NA,
+    .groups = 'drop'
+  ) |>
+  arrange(desc(mode), evals.to.target)
+campaign.speed
+campaign.speed.summary = campaign.speed |> 
+  group_by(mode) |> 
+  summarize(
+    mean.ttt = mean(evals.to.target),
+    sd.ttt = sd(evals.to.target)
+  ) |>
+  arrange(desc(mode))
+campaign.speed.summary
+
+fig.convergence <- ggplot(campaigns, aes(x = evals, y = pc, color = seed)) +
+  geom_point(size = 0.8, alpha = 0.2) +
+  geom_line(aes(y = pc.best), linewidth = 1) +
+  geom_hline(
+    yintercept = 100,
+    linetype = 1,
+    color = 'gray40'
+  ) +
+  geom_hline(
+    yintercept = 99,
+    linetype = 2,
+    color = 'gray40'
+  ) +
+  coord_cartesian(ylim = c(85, 100.5)) +
+  facet_wrap(
+    ~ factor(mode, c("POS", "NEG")),
+    labeller = as_labeller(c(POS = "Positive mode", NEG = "Negative mode"))
+  ) +
+  labs(
+    x = 'Evaluations (4 per batch)',
+    y = 'PPS (% of best found)'
+  ) +
+  theme(
+    legend.position = "bottom"
+  )
+fig.convergence
+
+marg.df = campaigns |>
+  pivot_longer(
+    c(ppm.find, min_peakwidth, max_peakwidth, log_noise, prefilter_scans, log_prefilter_intensity),
+    names_to = 'parameter', values_to = 'value'
+  ) |>
+  mutate(
+    mode = factor(mode, c('POS', 'NEG')),
+    parameter = factor(parameter,
+      c('min_peakwidth', 'max_peakwidth', 'ppm.find', 'log_noise', 
+      'log_prefilter_intensity', 'prefilter_scans')),
+  )
+marg.df |> head()
+marg.df |> nrow()
+
+fig.marginals = ggplot(marg.df, aes(value, pc, color = seed)) +
+  geom_point(size = 0.6, alpha = 0.2) +
+  guides(color = 'none') +
+  facet_grid(
+    mode ~ parameter,
+    scales = 'free_x',
+    labeller = labeller(
+      mode = c(POS = 'Positive mode', NEG = 'Negative mode'),
+      parameter = as_labeller(c(
+        log_noise = 'log noise',
+#        log_prefilter_intensity = 'log[10]~prefilter~intensity',
+        log_prefilter_intensity = 'log prefilter int.',
+        prefilter_scans = 'prefilter\nscans',
+        min_peakwidth = 'min\npeakwidth (s)',
+        max_peakwidth = 'max\npeakwidth (s)',
+        ppm.find = 'ppm'
+      ))
+    )
+  ) +
+  labs(
+    x = NULL,
+    y = 'PPS (% of best found)'
+  ) +
+  scale_x_continuous(breaks = ~ pretty(.x, n = 4))
+fig.marginals
+
+fig.convergence.total = (fig.convergence / fig.marginals) +
+  plot_layout(guides = 'collect') +
+  plot_annotation(tag_levels = 'a') &
+  theme(
+    legend.position = 'bottom'
+  )
+fig.convergence.total
+
+dir.create("figures/convergence", showWarnings = FALSE)
+ggsave("figures/convergence/plot.pdf",
+  plot = fig.convergence.total, width = 5.167, height = 6.889,
+  units = 'in', device = cairo_pdf
+)
+```
+
+Figure 3: BO convergence by start size with real campaigns on data
+```{r}
+
+```
+
+Figure 4: BayBE converges to the optimum faster than random search
+```{r}
+NCP <- baybe.parameters$NumericalContinuousParameter
+TwoPhaseMetaRecommender <- baybe.recommenders$TwoPhaseMetaRecommender
+BotorchRecommender <- baybe.recommenders$BotorchRecommender
+RandomRecommender <- baybe.recommenders$RandomRecommender
+pp.parameters <- c(
+  NCP(name = 'ppm.find', bounds = c(2, 20)),
+  NCP(name = 'min_peakwidth', bounds = c(2, 6)),
+  NCP(name = 'max_peakwidth', bounds = c(10, 60)),
+  #  NDP(name = 'prefilter_scans', values = as.numeric(3:12)),
+  NCP(name = 'prefilter_scans', bounds = c(3, 12)),
+  NCP(name = 'log_prefilter_intensity', bounds = c(2, 7)),
+  #  NCP(name = 'mzdiff', bounds = c(-0.01, 0.01)),
+  NCP(name = 'log_noise', bounds = c(2, 5))
+)
+
+constraints <- c(
+  baybe.constraints$ContinuousLinearConstraint(
+    parameters = c('max_peakwidth', 'min_peakwidth'),
+    operator = '>=',
+    coefficients = c(1, -1),
+    rhs = 1
+  )
+)
+
+searchspace <- baybe.searchspace$SearchSpace$from_product(
+  pp.parameters,
+  constraints
+)
+
+target <- baybe.targets$NumericalTarget(name = 'PPS')
+
+objective <- baybe.objectives$SingleTargetObjective(target)
+pp.campaign <- Campaign$Campaign(
+  searchspace = searchspace,
+  objective = objective
+  #  recommender = recommender
+)
+
+# Loading grid search data
+campaign.data <- read_csv('figures/4/grid_scales_results_complete.csv')
+campaign.data |> colnames()
+campaign.data |> select(setting) |> dplyr::slice(1)
+best <- campaign.data |> slice_max(PPS, n = 1, with_ties = FALSE)
+best
+best$PPS
+
+# Random search emulation
+set.seed(1)
+max.evaluations <- 200
+target <- 0.99 * best$PPS
+
+random.search <- map(
+  1:1000,
+  ~ {
+    samples <- sample(campaign.data$PPS)
+    tibble(
+      rep = .x,
+      evaluations = seq_along(samples),
+      best.so.far = cummax(samples)
+    )
+  }
+) |>
+  list_rbind()
+
+rs.curve <- random.search |>
+  filter(evaluations <= max.evaluations) |>
+  group_by(evaluations) |>
+  summarize(
+    median = median(best.so.far),
+    low = quantile(best.so.far, 0.05),
+    high = quantile(best.so.far, 0.95),
+    .groups = 'drop'
+  ) |>
+  mutate(method = 'random_search')
+
+
+# Random-seed search data
+bo.files = dir(path = 'figures/4/sim', pattern='.seed\\d+\\.json', full.names = TRUE)
+bo.files[1]
+#bo.data = baybe$Campaign$from_json(bo.files[1])
+bo.data.list = bo.files |>
+  set_names(basename(bo.files)) |>
+  map(baybe$Campaign$from_json)
+bo.data.list |> length()
+#bo.data.list[[1]] |> colnames()
+bo.data = map_dfr(bo.data.list, ~ .x$measurements, .id = 'file') |>
+  group_by(file) |>
+  mutate(
+    method = 'BO',
+    random.init = str_extract(file, 'start\\d+') |> str_replace('start', ''),
+    evaluations = row_number(),
+    seed = str_extract(file, 'seed\\d+') |> str_replace('seed', '') |> as.numeric(),
+    best.so.far = cummax(PPS)
+  ) |>
+  group_by(file, BatchNr) |> slice_tail(n=1) |> ungroup()
+  #mutate(best.so.far = cummax(PPS))
+#bo.data = map_dfr(bo.data.list, ~ bind_cols(.x$recommendations, .x$measurements))
+#bo.data |> nrow()
+bo.data |> head()
+bo.data |> select(best.so.far) |> tail()
+bo.curve = bo.data |>
+  filter(str_detect(file, 'pos')) |> 
+  group_by(method, evaluations, random.init) |>
+  summarize(
+    median = median(best.so.far),
+    low = quantile(best.so.far, 0.05),
+    high = quantile(best.so.far, 0.95),
+    .groups = 'drop'
+  )
+bo.curve
+bo.data |> slice_max(PPS, n = 1)
+
+curves = bind_rows(rs.curve, bo.curve)
+curves |> head()
+fig.4.a = ggplot(curves, aes(evaluations, median, color = random.init, fill = random.init)) +
+  geom_ribbon(aes(ymin = low, ymax= high), alpha = 0.15, color = NA) +
+  geom_line(linewidth = 0.8) +
+  geom_hline(
+    yintercept = c(best$PPS, target),
+    linetype = c(1,2),
+    color = 'grey40'
+  ) +
+  geom_vline(
+#    aes(xintercept = as.numeric(random.init)),
+    data = ~ .x |> distinct(random.init) |> filter(!is.na(random.init)),
+    aes(
+      xintercept = as.numeric(random.init),
+      color = random.init
+      ),
+    linetype = 3
+#    color = 'firebrick'
+  ) +
+  labs(
+    x = 'evaluations',
+    y = 'cumulative best PPS',
+    color = 'Initial random recommendations',
+    fill = 'Initial random recommendations',
+    title = 'Cumulative best on 840-point grid: random search vs Bayesian 
+    optimization',
+    subtitle = 'lines: median; bands: 5\u201395th percentile; solid: grid optimum;
+    gray dashed: target at 99% optimum; vertical dashed: switch over to BO'
+  ) +
+  scale_color_viridis_d(
+    end=0.85, 
+    na.value = 'grey35', 
+    aesthetics = c('color', 'fill'),
+    labels = ~ ifelse(is.na(.x), 'random search', as.character(as.integer(.x)))
+  ) + 
+  theme_classic(base_size = 9) +
+  theme(legend.position = 'bottom')
+fig.4.b = fig.4.a +
+  coord_cartesian(
+    ylim=c(1000, best$PPS + 20),
+    xlim = c(0, 75)
+  ) +
+  labs(title = 'Zoom to PPS > 1000, evaluations < 100', subtitle = NULL)
+patchwork::wrap_plots(fig.4.a, fig.4.b, ncol = 1, guides = 'collect') &
+  theme(legend.position = 'bottom')
+
+# function for how many evals it took to reach 99% optimum based on seed
+reach <- function(data, group) {
+  data |>
+    group_by(across(all_of(group))) |>
+    summarize(
+      evals.to.target = min(evaluations[best.so.far >= target]),
+      .groups = 'drop'
+    )
+}
+
+bo.reach.pos = bo.data |> 
+  filter(str_detect(file, 'pos')) |> 
+  reach(c('seed', 'random.init')) |>
+  mutate(method = 'BO')
+bo.reach.pos
+
+rs.reach <- reach(random.search, group = 'rep') |>
+  mutate(method = 'random_search')
+rs.reach |> head()
+rs.reach |> tail()
+
+median(rs.reach$evals.to.target)
+max(rs.reach$evals.to.target)
+min(rs.reach$evals.to.target)
+# Just curious how many got it in one
+sum(rs.reach$evals.to.target==1)
+# 0.3% chance
+
+reach.summary = bind_rows(bo.reach.pos, rs.reach) |>
+  group_by(random.init) |>
+  summarize(
+    runs = n(),
+    reached = sum(is.finite(evals.to.target)),
+    median = median(evals.to.target),
+    low = quantile(evals.to.target, 0.05),
+    high = quantile(evals.to.target, 0.95),
+    .groups = 'drop'
+  )  |>
+  mutate(
+    method = ifelse(is.na(random.init), 
+      'random search', 
+      'BO'
+    )
+  )
+reach.summary
+
+#labels = ~ ifelse(is.na(.x), 'random search', as.character(as.integer(.x)))
+fig.4.c = ggplot(reach.summary, aes(y=factor(random.init), color=random.init)) +
+  geom_segment(aes(x = low, xend = high, yend = random.init), linewidth = 1.1) +
+  geom_point(aes(x = median), size = 4) +
+  geom_text(
+    aes(x=median,
+      label = ifelse(
+        is.na(random.init),
+        sprintf('random search: %s', median),
+        sprintf(
+          fmt = '%s random init: %s',
+  #        sub(pattern = ' random first', replacement = ' first', method),
+          as.character(as.integer(random.init)), median
+  #        format(round(median), big.mark = ',', trim = TRUE)
+        )
+      ),
+      hjust = ifelse(is.na(random.init),
+        0.9, 0.5)
+    ),
+    vjust = -1.3, size = 4, color = 'gray20'
+  ) +
+  scale_x_log10(
+    limits = c(4, 1000),
+    breaks = c(10, 100, 1000),
+    labels = scales::comma
+  ) +
+  scale_y_discrete(
+    limits = rev(reach.summary$random.init),
+    expand = expansion(add = c(0.5, 1))
+  ) +
+  scale_color_viridis_d(end=0.85, na.value = 'grey35') +
+  labs(
+    x = 'evaluations (log scale)',
+    y = NULL,
+    title = 'evaluations to converge (99% optimum)',
+    subtitle = 'median and 5\u201395% range by seed'
+  ) +
+#  scale_y_discrete(limits = ~ c(NA, .x)) +
+  guides(color = 'none') +
+  theme_classic() +
+  theme(
+    axis.text.y = element_blank(),
+    axis.ticks.y = element_blank(),
+    axis.line.y = element_blank()
+  )
+
+#(patchwork::wrap_plots(fig.4.a, fig.4.b, ncol = 1, guides = 'collect') &
+#  theme(legend.position = 'bottom') | fig.4.c) +
+#  plot_layout(widths = c(2, 1), guides = 'collect') &
+#  theme(legend.position='bottom')
+fig.4 = (patchwork::wrap_plots(fig.4.a, fig.4.b, ncol = 1) |
+  #theme(legend.position = 'bottom') | 
+  fig.4.c) +
+  plot_layout(widths = c(2, 1), guides = 'collect') &
+  theme(legend.position='bottom')
+ggsave('figures/4/fig4_1_2.pdf', plot = fig.4, width = 12, height = 8,
+  device = cairo_pdf)
+hgd_close()
+```
+# TODO
+[x] - The right panel’s title is cut off at “best settings)”. The fonts on that side are also larger than on the left.
+[x] - “NA” in the legend should read “random search”. Drop the zero padding on the start sizes too: 1, 2, 4, not 01, 02, 04.
+[ ] - The bands in the zoomed panel are unreadable. Eight overlapping translucent bands blur into one. Keep the band for random search only and show BO as median lines; the right panel already gives BO’s spread. With 20 runs, the 5–95% band is mostly the two most extreme runs anyway.
+[x] - The seven red switch-over lines are clutter. They aren’t coloured to match their series. Drop them, or mark each switch point as a dot on its own line.
+[x] - The top panel is mostly redundant with the zoom. Either drop it, or keep it only to show random search still short of the target at 200 evaluations.
+ake the target wording consistent. It’s “99% optimum” on the left and “99% of best settings” on the right; use “99% of the grid optimum” in both. Also replace the “5 -- 95” double hyphens with an en dash (5–95%).
+[ ] - Move the titles into the caption. Journal figures usually carry the explanation there, and the space goes to the plots.
+[x] - Fix right labels leading 0s
+[ ] - geom_points for campaign points
+
+//Figure 5: Seconds to scales conversion issues with centWave
+Figure 5: PPS across peakwidth
+```{r}
+# TODO: make code for generating the two grid result files
+# Random-seed search data
+# shouldn't need campaign data for this. figure uses the grid sweeps
+#pos.campaign = loadCampaign('pp_campaign_results_POS_seed17_20261019_1425.json')
+#pos.campaign.data = pos.campaign$measurements
+#best <- pos.campaign.data |> dplyr::slice_max(PPS, n = 1)
+#best
+
+# Should rewrite script for generating grid data csvs
+#positive.grid <- read_csv("figures/4/grid_scales_results_complete.csv")
+#negative.grid <- read_csv("figures/5/neg_grid_results.csv")
+positive.grid <- read_csv("figures/5/grid_POS.csv")
+negative.grid <- read_csv("figures/5/grid_NEG.csv")
+# check for log messages
+#positive.grid |> filter(!is.na(message) | status != 'ok')
+#negative.grid |> filter(!is.na(message) | status != 'ok')
+positive.grid |> head()
+cols <- c(
+  "mode",
+  "scale.min",
+  'scale.max',
+  "prefilter_scans",
+  "log_prefilter",
+  "min_pw",
+  "max_pw",
+  "PPS"
+)
+fig.5.data <- bind_rows(
+  positive = positive.grid |>
+    mutate(scale.min = smallest.scale, scale.max = largest.scale) |>
+    select(all_of(cols)),
+  negative = negative.grid |>
+    mutate(scale.min = smallest.scale, scale.max = largest.scale) |>
+    select(all_of(cols))
+) |>
+  mutate(
+    mode = factor(mode, levels = c("POS", "NEG"))
+  ) |>
+  group_by(mode) |>
+  mutate(unit = median(min_pw / scale.min)) |>
+  #  filter(
+  #    prefilter_scans == prefilter_scans[which.max(PPS)],
+  #    log_prefilter == log_prefilter[which.max(PPS)]
+  #  ) |>
+  mutate(best = PPS == max(PPS)) |>
+  ungroup()
+fig.5.data |> head()
+fig.5.data |> filter(best == TRUE)
+fig.5.a <- fig.5.data |>
+  ggplot(aes(min_pw, max_pw + unit / 2, fill = PPS)) +
+  geom_tile(aes(width = unit, height = 2 * unit)) +
+  geom_tile(
+    data = ~ dplyr::filter(.x, best),
+    aes(width = unit, height = 2 * unit),
+    fill = NA,
+    color = "red",
+    linewidth = 0.8
+  ) +
+  facet_wrap(
+    ~mode,
+    labeller = as_labeller(c(POS = "Positive mode", NEG = "Negative mode"))
+  ) +
+  scale_fill_viridis_c(
+    end = 0.85,
+    limits = c(700, NA),
+    oob = scales::squish,
+    labels = ~ ifelse(.x == 700, "\u2264 700", .x)
+  ) +
+  labs(
+    x = "peakwidth lower bound (s)",
+    y = "peakwidth upper bound (s)",
+    fill = "PPS"
+  ) +
+  theme(
+    legend.key.height = unit(1, "null"),
+    legend.ticks.length = unit(c(-0.15, 0), "cm"),
+    legend.frame = element_rect(color = "gray10"),
+    legend.ticks = element_line(color = "gray10")
+  )
+fig.5.a
+ggsave(
+  'figures/5/fig5a.pdf',
+  plot = fig.5.a,
+  width = 12,
+  height = 8,
+  device = cairo_pdf
+)
+
+# Fig 5 B
+# Peakwidth conversion from seconds to scales
+files <- dir(path = '_mzML', pattern = 'QC\\d+\\.mzML$', full.names = TRUE)
+spacing <- map_dbl(
+  files,
+  ~ {
+    sp <- Spectra(.) |> filterMsLevel(1L) |> filterRt(c(25, 480))
+    mean(diff(rtime(sp)))
+  }
+) |>
+  set_names(sub(
+    pattern = '^(POS|NEG)_.*_(QC\\d+)\\.mzML$',
+    replacement = '\\1 \\2',
+    basename(files)
+  ))
+spacing
+boundaries <- expand_grid(file = names(spacing), scale = 3:16) |>
+  mutate(from.seconds = (scale - 0.5) * 2 * spacing[file]) |>
+  pivot_wider(names_from = file, values_from = from.seconds)
+boundaries |> head()
+steps <- tibble(file = names(spacing), spacing = spacing) |>
+  separate_wider_delim(
+    file,
+    ' ',
+    names = c('mode', 'QC'),
+    cols_remove = FALSE
+  ) |>
+  cross_join(tibble(scale = 3:16)) |>
+  mutate(seconds = (scale - 0.5) * 2 * spacing) # TODO double check
+
+#best.scales = bind_rows(POS = positive.grid, NEG = negative.grid, .id = 'mode') |>
+fig.5.data
+best.scales <- fig.5.data |>
+  slice_max(PPS, by = mode) |>
+  select(mode, min_pw, max_pw, scale.min, scale.max) |>
+  pivot_longer(c(min_pw, max_pw), names_to = 'bound', values_to = 'seconds') |>
+  mutate(scale = if_else(bound == 'min_pw', scale.min, scale.max))
+best.scales
+#  select(mode, bound, seconds, scale) |>
+pw.bars <- best.scales |>
+  select(mode, bound, seconds, scale) |>
+  pivot_wider(names_from = mode, values_from = seconds)
+pw.bars
+fig.5.b <- ggplot(
+  data = steps,
+  aes(seconds, scale, color = mode, group = file)
+) +
+  geom_segment(
+    data = pw.bars,
+    aes(x = NEG, xend = POS, y = scale, yend = scale),
+    inherit.aes = FALSE,
+    color = '#9ecae1',
+    linewidth = 6,
+    lineend = 'round',
+    alpha = 0.6
+  ) +
+  # conversion with mean spacing per file before rounding
+  geom_abline(
+    data = ~ distinct(., file, mode, spacing),
+    aes(slope = 1 / (2 * spacing), intercept = 0, color = mode),
+    linetype = 2,
+    linewidth = 0.5
+#    show.legend = FALSE
+  ) +
+  geom_step(direction = 'hv', linewidth = 0.8, alpha = 0.7) +
+  geom_point(
+    data = best.scales,
+    aes(seconds, scale, fill = mode),
+    inherit.aes = FALSE,
+    size = 3.5,
+    shape = 21,
+    color = 'white',
+    stroke = 1
+  ) +
+  scale_fill_manual(
+    values = c(POS = 'firebrick', NEG = 'gray10'),
+    guide = 'none'
+  ) +
+  scale_x_continuous(breaks = seq(3, 12, 1)) +
+  scale_y_continuous(breaks = seq(4, 16, 2)) +
+  scale_color_manual(
+    values = c(POS = 'firebrick', NEG = 'gray10'),
+    labels = ~ sprintf(
+#      '%s (mean MS1 spacing %.4f\u2013%.4f s)',
+      '%s, spacing %.3f\u2013%.3f s',
+      c(POS = 'positive', NEG = 'negative')[.],
+      tapply(spacing, sub(' .*', '', names(spacing)), min)[.],
+      tapply(spacing, sub(' .*', '', names(spacing)), max)[.]
+    )
+  ) +
+  coord_cartesian(xlim = c(2.5, 12), expand = FALSE) +
+  labs(x = 'peakwidth bound (s)', y = 'scale', color = NULL) +
+  guides(color = guide_legend(ncol = 1)) +
+  theme(
+    legend.position = 'inside',
+    legend.position.inside = c(0.02, 0.98),
+    legend.justification = c(0, 1),
+    #    legend.title = element_blank()
+  )
+fig.5.b
+# Fig 5 C
+# PPS by peakwidth at one fixed bound, showing stepwise results
+pos.qc.files <- files[str_detect(files, 'POS')]
+pos.qc.files
+sweep.file <- 'figures/5/peakwidth_sweeps.csv'
+if (!file.exists(sweep.file)) {
+  # ~ 1 hr on 4 cores
+  status <- system2('Rscript', 'figures/5/sweep.r')
+  stopifnot(status == 0, file.exists(sweep.file))
+}
+sweep.results <- read_csv(sweep.file)
+
+sweep.data <- sweep.results |>
+  mutate(
+    seconds = if_else(
+      sweep == 'min_peakwidth',
+      min_peakwidth,
+      max_peakwidth
+    )
+  )
+# For second y axis plotting
+pps.range <- range(sweep.data$PPS)
+npeaks.range <- range(sweep.data$npeaks)
+#b = diff(pps.range) / diff(npeaks.range)
+#a = pps.range[1] - b * npeaks.range[1]
+b <- diff(npeaks.range) / diff(pps.range)
+a <- npeaks.range[1] - b * pps.range[1]
+fig.5.c <- ggplot(sweep.data, aes(x = seconds, color = sweep)) +
+  geom_step(
+    aes(y = npeaks, linetype = 'number of peaks'),
+    direction = 'mid',
+    linewidth = 1.1
+  ) +
+  geom_step(
+    aes(y = a + b * PPS, linetype = 'PPS'),
+    direction = 'mid',
+    linewidth = 1.1
+  ) +
+  scale_y_continuous(
+    name = 'number of peaks',
+    sec.axis = sec_axis(~ (. - a) / b, name = 'PPS')
+  ) +
+  scale_linetype_manual(
+    values = c(PPS = '22', 'number of peaks' = 'solid')
+  ) +
+  guides(
+    linetype = guide_legend(
+      override.aes = list(color = 'gray20', linewidth = 0.8)
+    )
+  ) +
+  labs(x = 'peakwidth bound (s)', color = NULL, linetype = NULL) +
+  theme(
+    legend.position = 'inside',
+    legend.position.inside = c(0.7, 0.3),
+    legend.text = element_text(size = 11)
+  ) # polish legend, might be able to go next to axes labels
+# Intermediate values (lil nubbins) occur where the four files cross a scale boundary
+# at slightly different peakwidth values, since each file is converted with
+# its own mean spacing.
+##
+
+# Patch together
+# rearrange so fig 5 a is on the bottom since it's the payoff
+#fig.5 = (patchwork::wrap_plots(fig.5.b, fig.5.c, fig.5.a, ncol = 2))
+fig.5 <- ((fig.5.b | fig.5.c) / fig.5.a) +
+  plot_annotation(tag_levels = 'A')
+#theme(legend.position = 'bottom') |
+#  fig.4.c) +
+#  plot_layout(widths = c(2, 1), guides = 'collect') &
+#  theme(legend.position='bottom')
+fig.5
+ggsave(
+  'figures/5/fig5_2_1_0.pdf',
+  plot = fig.5,
+  width = 12,
+  height = 8,
+  device = cairo_pdf
+)
+```
+## TODO
+[x] - fix legend and scales with patchwork
+[ ] - check peakwidth doesn't move with ppm changes
+
+Figure 6: Width 10 against 60 example traces
+narrow vs wide peakwidth traces,, intense peaks, neighboring peaks
