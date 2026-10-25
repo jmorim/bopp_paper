@@ -1,0 +1,24 @@
+```{r}
+library(MsBackendMetaboLights)
+library(stringr)
+mtbls.repo = 'MTBLS13336'
+all.files = mtbls_list_files(mtbls.repo)
+all.files
+
+study.info = read.table(paste0(mtbls_ftp_path(mtbls.repo),
+  grep('^a_', all.files, value =TRUE)), sep = '\t', header = TRUE, check.names = FALSE)
+
+save.dir = './data/_raw/'
+dir.create(save.dir, recursive = TRUE)
+while(length(dir(save.dir)) < nrow(study.info)){
+response.table = curl::multi_download(
+  urls = paste0(
+    mtbls_ftp_path(mtbls.repo) |> str_replace('ftp://', 'https://'),
+    study.info[, 'Raw Spectral Data File']),
+  destfiles = paste0(
+    save.dir, stringr:: str_replace(study.info[, 'Raw Spectral Data File'], 'FILES/', '')
+  ),
+  resume = TRUE
+)
+}
+```
