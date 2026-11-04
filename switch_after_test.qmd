@@ -1,0 +1,439 @@
+```{r}
+Sys.setenv(PYTHONNOUSERSITE='1')
+library(reticulate)
+use_condaenv(
+  'baybe',
+  conda = Sys.which('conda'),
+  required = TRUE
+)
+library(xcms)
+library(stringr)
+library(dplyr)
+library(MsExperiment)
+library(MsBackendMetaboLights)
+library(tictoc)
+library(purrr)
+library(furrr)
+library(LCMStools)
+library(colorspace)
+library(readr)
+library(SummarizedExperiment)
+#library(ropls)
+library(ggplot2)
+library(readr)
+library(patchwork)
+library(tidyr)
+library(httpgd)
+if (interactive()) hgd()
+
+cores = 4L
+beta_cor.threshold = 0.85
+#if(.Platform$OS == 'windows'){
+#  register(bpstart(SnowParam(cores, progressbar=FALSE)))
+#} else if(.Platform$OS == 'unix'){
+#  register(bpstart(MulticoreParam(cores, progressbar=FALSE)))
+#}
+
+mzml.files = dir('_mzML', pattern='.mzML', full.names = TRUE)
+pos.files = mzml.files[mzml.files |> str_detect('POS')]
+pos.files
+
+mtbls.repo = 'MTBLS13336'
+all.files = mtbls_list_files(mtbls.repo)
+study.info = read.table(paste0(mtbls_ftp_path(mtbls.repo), grep('^a_', all.files, value = TRUE)),
+    sep = '\t', header = TRUE, check.names = FALSE)
+study.info.m = study.info
+colnames(study.info.m) = make.unique(colnames(study.info.m))
+study.info.m = study.info.m |>
+  mutate(
+    polarity = str_extract(`Sample Name`, 'POS|NEG'),
+    year = str_extract(`Sample Name`, '\\_\\d+\\_') |> str_replace_all('\\_', '') |> as.numeric()
+  )
+pos.data = readMsExperiment(pos.files, 
+  sampleData = study.info.m |> filter(polarity == 'POS'))
+year.levels = sort(unique(sampleData(pos.data)$year))
+year.colors = sequential_hcl(length(year.levels), 'Viridis')
+names(year.colors) = sprintf('%02d', year.levels)
+year.colors['NA'] = '#7f7f7f'
+year.colors
+sample.colors = year.colors[str_replace_na(
+  sprintf('%02d',sort(sampleData(pos.data)$year, na.last = TRUE)))]
+sample.colors
+
+qc.data = pos.data |> filterFile(which(is.na(sampleData(pos.data)$year)))
+qc.data = qc.data |> filterRt(c(25, 480)) # Update this to not hardcode
+rm(pos.files, pos.data)
+
+#nines.test = function(r, cap = 3) pmin(-log10(1 - pmax(r, 0)), cap)
+scoreBeta = function(beta_cor, threshold = 0.85, cap = 3) {
+  nines = function(r) pmin(-log10(1 - pmax(r, 0)), cap)
+#  nines = pmin(-log10(1 - pmax(beta_cor, 0)), cap)
+  pmax(nines(beta_cor) - nines(threshold), 0)
+}
+
+filterBeta = function(object, cor.t=0.85, snr.t = 0) {
+  beta.scores = chromPeakSummary(object, BetaDistributionParam())
+  good.peaks = which(beta.scores[,'beta_cor'] > cor.t & beta.scores[,'beta_snr'] > snr.t)
+#  good.peaks = which(chromPeakSummary(object, BetaDistributionParam())[,'beta_cor'] > t )
+  filterChromPeaks(object, keep = good.peaks)
+}
+plot.progress = function(campaign) {
+  m = campaign$measurements |> as_tibble() |>
+    #mutate(run = row_number(), best = cummax(feature.score))
+    mutate(run = row_number(), best = cummax(PPS))
+
+  #trace = ggplot(m, aes(run, feature.score)) +
+  trace = ggplot(m, aes(run, PPS)) +
+    geom_point(alpha = 0.5) +
+    geom_step(aes(y = best), colour = 'firebrick') +
+    theme_classic()
+
+  marginals = m |>
+    pivot_longer(all_of(params), names_to = 'param') |>
+    #ggplot(aes(value, feature.score, colour = run)) +
+    ggplot(aes(value, PPS, colour = run)) +
+    geom_point() +
+    facet_wrap(~param, scales = 'free_x', nrow = 2) +
+    scale_colour_viridis_c() +
+    theme_classic()
+
+  p = trace / marginals + plot_layout(heights = c(1, 2))
+
+  if (interactive()) print(p)
+  dir.create(sprintf('pp_campaign_%s', ts))
+  ggsave(
+    sprintf(
+      'pp_campaign_%s/progress_%s.pdf',
+      ts,
+      format(Sys.time(), '%Y%m%d_%H%M%S')
+    ),
+    p,
+    width = 12,
+    height = 9
+  )
+}
+
+
+baybe = import('baybe')
+torch = import('torch')
+baybe.parameters = import('baybe.parameters')
+baybe.constraints = import('baybe.constraints')
+baybe.searchspace = import('baybe.searchspace')
+baybe.targets = import('baybe.targets')
+baybe.objectives = import('baybe.objectives')
+baybe.recommenders = import('baybe.recommenders')
+Campaign = import('baybe.campaign')
+NCP = baybe.parameters$NumericalContinuousParameter
+#NDP = baybe.parameters$NumericalDiscreteParameter
+TwoPhaseMetaRecommender = baybe.recommenders$TwoPhaseMetaRecommender
+BotorchRecommender = baybe.recommenders$BotorchRecommender
+RandomRecommender = baybe.recommenders$RandomRecommender
+pp.parameters = c(
+  NCP(name = 'ppm.find', bounds = c(2, 20)),
+  NCP(name = 'min_peakwidth', bounds = c(2, 6)),
+  NCP(name = 'max_peakwidth', bounds = c(10, 60)),
+#  NDP(name = 'prefilter_scans', values = as.numeric(3:12)),
+  NCP(name = 'prefilter_scans', bounds = c(3, 12)),
+  NCP(name = 'log_prefilter_intensity', bounds = c(2, 7)),
+#  NCP(name = 'mzdiff', bounds = c(-0.01, 0.01)),
+  NCP(name = 'log_noise', bounds = c(2, 5))
+)
+
+constraints = c(
+  baybe.constraints$ContinuousLinearConstraint(
+    parameters = c('max_peakwidth', 'min_peakwidth'),
+    operator = '>=',
+    coefficients = c(1, -1),
+    rhs = 1
+  )
+)
+
+searchspace = baybe.searchspace$SearchSpace$from_product(
+  pp.parameters,
+#  c(
+#    pp.parameters, 
+#    refine.parameters, 
+#    beta.parameters, 
+#    group.parameters
+#    dratio.parameters
+#    ), 
+  constraints)
+
+#recommender = TwoPhaseMetaRecommender(
+#  initial_recommender = RandomRecommender(),
+#  recommender = BotorchRecommender(),
+#  # docs say either 2(d+1) or 5d to 10d initial points recommended
+#  # so 2*15 or 5*14 -- 10*14
+#  # TODO run experiment at these different switch_after levels
+#  switch_after = 60L#10d#70L#140L
+#)
+
+target = baybe.targets$NumericalTarget(name='PPS')
+
+objective = baybe.objectives$SingleTargetObjective(target)
+pp.campaign = Campaign$Campaign(
+  searchspace = searchspace,
+  objective = objective
+#  recommender = recommender
+)
+
+#params = c(pp.campaign$searchspace$discrete$parameter_names,
+#  pp.campaign$searchspace$continuous$parameter_names)
+params = unlist(pp.campaign$searchspace$continuous$parameter_names)
+#params = params |> list_c()
+
+## Abstract evaluate batch
+evaluate.batch = function(recs, data) {
+  recs = as.data.frame(recs)
+  recs$prefilter_scans = round(recs$prefilter_scans)
+
+  future_map(seq_len(nrow(recs)), ~ {
+    r = recs[., , drop=FALSE]
+    tryCatch({
+      inner = BiocParallel::MulticoreParam(2) # Fix this being hardcoded
+
+      peaks.result = findChromPeaks(
+        data,
+        CentWaveParam(
+          ppm = r$ppm.find,
+          peakwidth = c(r$min_peakwidth, r$max_peakwidth),
+          snthresh = 0,
+          prefilter = c(r$prefilter_scans, 10^r$log_prefilter_intensity),
+          mzdiff = 0.001,
+          noise = 10^r$log_noise # TODO fix this at 10^2 or 10^3 after compare
+        ),
+        BPPARAM = inner
+      )
+
+      # If nothing found, record score of 0
+      if (!hasChromPeaks(peaks.result)) {
+        return(bind_cols(r, npeaks = 0, good.peaks = 0, PPS = 0))
+      }
+
+      beta.metrics = chromPeakSummary(peaks.result, BetaDistributionParam(),
+        BPPARAM = inner)
+      bc = beta.metrics[, 'beta_cor']
+      bc[is.na(bc)] = 0 # penalizes NAs (peaks under 5 scans for beta calcs)
+      peak.scores = scoreBeta(bc, threshold = beta_cor.threshold)
+
+      bind_cols(
+        r,
+        npeaks = length(bc),
+        good.peaks = sum(bc > beta_cor.threshold),
+        PPS = sum(peak.scores)^2 / (length(bc) + 1)
+      )
+    }, error = function(msg) {
+      # report crashing and drop row
+      message(sprintf('evaluation %d failed: %s', ., conditionMessage(msg)))
+      NULL
+    })
+  }, .options = furrr_options(seed=TRUE)) |> 
+  bind_rows()
+}
+
+run.iteration = function(campaign, data, batch_size = cores) {
+  recs = campaign$recommend(batch_size = batch_size)
+  results = evaluate.batch(recs, data)
+  print(results)
+  if (nrow(results) > 0) campaign$add_measurements(results)
+  list(recommendations = recs, measurements = results)
+}
+
+### Set up shared points for switch_after tests
+random = RandomRecommender()
+plan(multisession, workers = cores)
+for (seed in 1L:3L) {
+  ts = format(Sys.time(), '%Y%m%d_%H%M')
+  baybe$utils$random$set_random_seed(seed)
+  # Recommends 60 points, which will be shared in the "switch_after" tests
+  pts = random$recommend(batch_size = 60L, searchspace = searchspace)
+  shared = evaluate.batch(pts, qc.data)
+  write_csv(
+    as_tibble(shared),
+    sprintf("rand_recs_%s_seed_%s.csv", seed, ts)
+  )
+  pts.r = as.data.frame(pts)
+  pts.r$prefilter_scans = round(pts.r$prefilter_scans)
+  missing = anti_join(pts.r, shared, by = params)
+  if (nrow(missing) > 0) shared = bind_rows(shared, evalute.batch(missing, qc.data))
+  shared = inner_join(pts.r, shared, by = params)
+  stopifnot(nrow(shared) == 60)
+
+  # Do random recommendations for 16, 32, then 60, close to 2(d+1), 5d, and 10d
+  # but matching cores used for parallelization
+  for (L in c(16, 32, 60)) {
+    tag = sprintf('seed_%d_L_%d_%s', seed, L, ts)
+    campaign = Campaign$Campaign(
+      searchspace = searchspace,
+      objective = objective,
+      recommender = BotorchRecommender()
+    )
+    campaign$add_measurements(shared[seq_len(L), ])
+    for (i in seq_len((160 - L) / cores)) {
+      print(sprintf('seed: %d, L: %d, iteration: %d', seed, L, i))
+      run.iteration(campaign, qc.data)
+      cat(
+        "R: ", round(sum(gc()[, 2]), digits = 1),
+        " MB | RSS: ",
+        round(
+          as.numeric(system(command = "ps -o rss= -p $PPID", intern = TRUE)) / 1024
+        ),
+        " MB\n"
+      )
+    }
+    write_csv(
+      as_tibble(campaign$measurements),
+      sprintf("rand_campaign_log_%s.csv", tag)
+    )
+    writeLines(campaign$to_json(), sprintf("rand_campaign_results_%s.json", tag))
+      plot.progress(campaign)
+  }
+}
+
+
+run.iteration.old = function(campaign, data, batch_size=cores) {
+  recs = campaign$recommend(batch_size = batch_size)
+  recs[, 'prefilter_scans'] = round(recs[, 'prefilter_scans'])
+  print('Running recs:')
+  print(recs)
+  results = future_map(seq_len(nrow(recs)), ~ {
+    tryCatch({
+      inner = BiocParallel::MulticoreParam(2)
+    # Peak finding
+    peaks.result = findChromPeaks(
+      data,
+      param = CentWaveParam(
+        ppm = recs[.x, 'ppm.find'],
+        peakwidth = c(recs[.x, 'min_peakwidth'], recs[.x, 'max_peakwidth']),
+        snthresh = 0,
+        prefilter = c(recs[.x, 'prefilter_scans'], 10^recs[.x, 'log_prefilter_intensity']),
+        mzdiff = 0.001, #recs[.x, 'mzdiff'],
+        noise = 10^recs[.x, 'log_noise']
+      ),
+      BPPARAM = inner
+    )
+    if (!hasChromPeaks(peaks.result)) {
+      print(paste0('peak picking failed for: ', recs[.x, ]))
+      return(fail(recs[.x, ]))
+    }
+    beta.metrics = chromPeakSummary(peaks.result, BetaDistributionParam(),
+      BPPARAM = inner)
+    bc = beta.metrics[, 'beta_cor']
+#    bc = bc[!is.na(bc)] # ignores NAs
+    bc[is.na(bc)] = 0 # penalizes NAs (peaks under scan threshold of 5 for beta 
+                      # calculation)
+#    nines = function(r, cap = 3) pmin(-log10(1 - pmax(r, 0)), cap)
+#    good.peaks = sum(pmax(nines(bc) - nines(recs[.x, 'cor_threshold']), 0))
+    peak.scores = scoreBeta(bc, threshold = beta_cor.threshold)
+    PPS = sum(peak.scores)^2 / (length(bc) + 1)
+#    bind_cols(
+    #      recs[.x, ],
+    #      'PPS' = PPS
+    #    )
+    ##    # Peak refining
+    ##    # Test doing this before and after and recalculating PPS
+    ##    peaks.merged = refineChromPeaks(peaks.result,
+    ##      MergeNeighboringPeaksParam(
+    ##        expandRt = 1,#recs[.x, 'expandRt'],
+    ##        expandMz = 0, #recs[.x, 'expandMz'],
+    ##        minProp = 0.9#recs[.x, 'minProp']
+    ##      )
+    ##    )
+    ###    # Peak filtering
+    ###    peaks.filtered = filterBeta(peaks.merged, cor.t = recs[.x, 'cor_threshold'],
+    ###      snr.t = recs[.x, 'snr_threshold'])
+    ###    # Peak grouping
+    ###    peaks.grouped = groupChromPeaks(peaks.filtered,
+    ###      PeakDensityParam(
+    ###        binSize = 10^(recs[.x, 'log_binSize']),
+    ###        bw = 10^(recs[.x, 'log_bw']),
+    ####        minFraction = recs[.x, 'minFraction'],
+    ###        minFraction = 0.5,
+    ###        ppm = recs[.x, 'ppm.group'],
+    ####        sampleGroups = sampleData(peaks.filtered)$year ## Need to abstract
+    ###        sampleGroups = rep(1, nrow(sampleData(peaks.filtered))) ## for now all qc's one group
+    ###      ))
+    ###    group.score = score.grouping(peaks.grouped)
+    ###    # Peak filling
+    ###    peaks.filled = fillChromPeaks(peaks.grouped, ChromPeakAreaParam())
+    ###    # SummarizedExperiment interfacing
+    ###    results.se = quantify(peaks.filled, method = 'sum', value = 'into', filled = FALSE)
+    ###    assays(results.se)$raw_filled = featureValues(peaks.filled,
+    ###      method = 'sum', value = 'into', filled = TRUE)
+    ###    # NA imputation
+    ###    tmp = apply(assay(results.se, 'raw_filled'), MARGIN = 1, na_unidis)
+    ###    assays(results.se)$raw_filled_imp = t(tmp)
+    ###    rm(tmp)
+    ###    # Median scaling
+    ###    mdns = apply(assay(results.se, 'raw_filled'), MARGIN = 2, median, na.rm = TRUE)
+    ###    nf_mdn = mdns / median(mdns)
+    ###    assays(results.se)$norm_imp = sweep(
+    ###      assay(results.se, 'raw_filled_imp'), MARGIN = 2, nf_mdn, FUN = '/')
+    ###
+    ###      # DRATIO filtering needs to go in a separate optimizer since it needs non-QC data
+    ####    # Dratio filtering
+    ####    filter.dratio = DratioFilter(
+    ####      threshold = recs[.x, 'filter_threshold'],
+    ####      qcIndex = is.na(results.se$year), # TODO abstract
+    ####      studyIndex = !is.na(results.se$year), # TODO abstract
+    ####      mad = TRUE
+    ####    )
+    ####    results.se.filtered = filterFeatures(results.se, filter = filter.dratio,
+    ####      assay = 'norm_imp')
+    ###
+    ###    # QC metrics for features
+    ####    feature.scores = score.features(results.se.filtered)
+    ####    feature.scores = score.features(results.se)
+    ###    # make results
+    ####    bind_cols(recs[.x, ], 'PPS' = PPS, 'group.score' = group.score, 'feature.score' = feature.scores)
+    bind_cols(
+      recs[.x, ],
+      'npeaks' = length(bc),
+      'good.peaks' = sum(bc > beta_cor.threshold),
+      'PPS' = PPS
+    )
+  }, error = function(msg) {
+    return(NA)
+  }
+    )
+  }, .options = furrr_options(seed=TRUE)) |> bind_rows()
+  print('Results:')
+  print(results)
+#    # Random feature diagnostic
+#    plotRandFeatures(peaks.filled)
+
+  campaign$add_measurements(results)
+  list(recommendations = recs, measurements = results)
+}
+
+max.iterations = 150
+ts = format(Sys.time(), '%Y%m%d_%H%M')
+plan(multisession, workers = cores)
+tic()
+for (i in seq_len(max.iterations)) {
+  result <- run.iteration(
+    campaign = pp.campaign,
+    data = qc.data |> filterRt(c(25, 480)),
+    batch_size = cores
+  )
+  cat(
+    i,
+    "R: ", round(sum(gc()[, 2]), digits = 1),
+    " MB | RSS: ",
+    round(
+      as.numeric(system(command = "ps -o rss= -p $PPID", intern = TRUE)) / 1024
+    ),
+    " MB\n"
+  )
+  write_csv(
+    as_tibble(pp.campaign$measurements),
+    sprintf("pp_campaign_log_%s.csv", ts)
+  )
+  writeLines(pp.campaign$to_json(), sprintf("pp_campaign_results_%s.json", ts))
+  if (i %% 10 == 0) {
+    plot.progress(pp.campaign)
+    #    plan(sequential); plan(multisession, workers = 4)
+  }
+}
+toc()
+```

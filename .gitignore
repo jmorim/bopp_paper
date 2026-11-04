@@ -3,6 +3,7 @@ archive/
 data/
 lib/
 plots/
+gnps/
 _claude_*/
 .vscode/
 

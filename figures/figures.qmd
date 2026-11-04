@@ -673,8 +673,10 @@ Figure 5: PPS across peakwidth
 # Should rewrite script for generating grid data csvs
 #positive.grid <- read_csv("figures/4/grid_scales_results_complete.csv")
 #negative.grid <- read_csv("figures/5/neg_grid_results.csv")
-positive.grid <- read_csv("figures/5/grid_POS.csv")
-negative.grid <- read_csv("figures/5/grid_NEG.csv")
+#positive.grid <- read_csv("figures/5/grid_POS.csv")
+#negative.grid <- read_csv("figures/5/grid_NEG.csv")
+positive.grid <- read_csv("_claude_20260607/constr48/grid/grid_POS.csv")
+negative.grid <- read_csv("_claude_20260607/constr48/grid/grid_NEG.csv")
 # check for log messages
 #positive.grid |> filter(!is.na(message) | status != 'ok')
 #negative.grid |> filter(!is.na(message) | status != 'ok')
@@ -743,7 +745,7 @@ fig.5.a <- fig.5.data |>
   )
 fig.5.a
 ggsave(
-  'figures/5/fig5a.pdf',
+  'figures/5/fig5a_2_0_0.pdf',
   plot = fig.5.a,
   width = 12,
   height = 8,
@@ -854,7 +856,8 @@ fig.5.b
 # PPS by peakwidth at one fixed bound, showing stepwise results
 pos.qc.files <- files[str_detect(files, 'POS')]
 pos.qc.files
-sweep.file <- 'figures/5/peakwidth_sweeps.csv'
+#sweep.file <- 'figures/5/peakwidth_sweeps.csv'
+sweep.file <- 'figures/5/peakwidth_sweeps_constr48.csv'
 if (!file.exists(sweep.file)) {
   # ~ 1 hr on 4 cores
   status <- system2('Rscript', 'figures/5/sweep.r')
@@ -922,7 +925,7 @@ fig.5 <- ((fig.5.b | fig.5.c) / fig.5.a) +
 #  theme(legend.position='bottom')
 fig.5
 ggsave(
-  'figures/5/fig5_2_1_0.pdf',
+  'figures/5/fig5_3_1_0.pdf',
   plot = fig.5,
   width = 12,
   height = 8,

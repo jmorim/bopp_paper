@@ -109,14 +109,38 @@ qc.data <- readMsExperiment(spectraFiles = qc.files, sampleData = qc.metadata)
 if (exists('rtr')) qc.data = qc.data |> filterRt(rtr)
 
 # Set up campaign variables
-pp.parameters <- c(
-  NCP(name = 'ppm.find', bounds = c(1, 20)),
-  NCP(name = 'min_peakwidth', bounds = c(2, 6)),
-  NCP(name = 'max_peakwidth', bounds = c(3, 30)),
-  NCP(name = 'prefilter_scans', bounds = c(2, 12)),
-  NCP(name = 'log_prefilter_intensity', bounds = c(4, 8)),
-  NCP(name = 'log_noise', bounds = c(4, 8))
-)
+# Needs to be an input
+# Quick detect from mzml file, assuming first is same as others
+# Changes peakwidth badly because my qtof method was hitting a wall
+mzml.header = readLines(qc.files[1], n = 500)
+analyzer.type = if (any(grepl('MS::1000484', mzml.header))) {
+  'orbitrap'
+} else if (any(grepl('MS:1000084', mzml.header))) {
+  'tof'
+} else {
+  stop('no orbitrap or time-of-flight analyzer listed in ', qc.files[1])
+}
+message('Detected ', analyzer.type, ' data')
+
+if (analyzer.type == 'orbitrap') {
+  pp.parameters = c(
+    NCP(name = 'ppm.find', bounds = c(1, 20)),
+    NCP(name = 'min_peakwidth', bounds = c(2, 6)),
+    NCP(name = 'max_peakwidth', bounds = c(3, 30)),
+    NCP(name = 'prefilter_scans', bounds = c(2, 12)),
+    NCP(name = 'log_prefilter_intensity', bounds = c(4, 8)),
+    NCP(name = 'log_noise', bounds = c(4, 8))
+  )
+} else if (analyzer.type == 'tof') {
+  pp.parameters = c(
+    NCP(name = 'ppm.find', bounds = c(1, 40)),
+    NCP(name = 'min_peakwidth', bounds = c(2, 10)),
+    NCP(name = 'max_peakwidth', bounds = c(3, 30)),
+    NCP(name = 'prefilter_scans', bounds = c(2, 12)),
+    NCP(name = 'log_prefilter_intensity', bounds = c(2, 6)),
+    NCP(name = 'log_noise', bounds = c(2, 6))
+  )
+}
 
 pp.campaign = buildCampaign(
   parameters = pp.parameters,

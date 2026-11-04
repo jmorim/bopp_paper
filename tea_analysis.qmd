@@ -1,0 +1,460 @@
+```{r}
+source('R/functions_xcms.r')
+library(xcms)
+library(MsBackendMetaboLights)
+library(MetaboCoreUtils)
+library(stringr)
+library(dplyr)
+library(MsExperiment)
+library(SummarizedExperiment)
+library(purrr)
+library(colorspace)
+library(webchem)
+library(httpgd)
+library(LCMStools)
+library(ropls)
+
+hgd()
+
+#if(.Platform$OS == 'windows'){
+#  register(bpstart(SnowParam(4, progressbar=FALSE)))
+#} else if(.Platform$OS == 'unix'){
+#  register(bpstart(MulticoreParam(4, progressbar=FALSE)))
+#}
+# Had issues with MulticoreParam locking arf at plotting.
+register(bpstart(SnowParam(4, progressbar = FALSE)))
+```
+## Load study data
+```{r}
+# Metadata from MetaboLights
+mtbls.repo <- "MTBLS13336"
+all.files <- mtbls_list_files(mtbls.repo)
+all.files
+study.info <- read.table(
+  paste0(mtbls_ftp_path(mtbls.repo), grep("^a_", all.files, value = TRUE)),
+  sep = "\t",
+  header = TRUE,
+  check.names = FALSE
+)
+
+study.info.m <- study.info
+colnames(study.info.m) <- make.unique(colnames(study.info.m))
+study.info.m <- study.info.m |>
+  mutate(
+    polarity = str_extract(`Sample Name`, "POS|NEG"),
+    year = str_extract(`Sample Name`, "\\_\\d+\\_") |>
+      str_replace_all("\\_", "") |>
+      as.numeric()
+  )
+
+# mzML files
+mzml.files <- dir("_mzML", pattern = "\\.mzML$", full.names = TRUE)
+data <- readMsExperiment(mzml.files, sampleData = study.info.m)
+sampleData(data)
+
+# Filter RT
+data.filtered = data |> filterRt(c(25, 480)) # From looking at chromatogram
+# Split by polarity
+pos.data = data.filtered[sampleData(data.filtered)$polarity=='POS']
+neg.data = data.filtered[sampleData(data.filtered)$polarity=='NEG']
+
+# Color palette
+year.levels <- sort(unique(study.info.m$year))
+year.colors <- sequential_hcl(length(year.levels), 'Viridis')
+names(year.colors) <- sprintf('%02d', year.levels)
+year.colors['NA'] = '#7f7f7f'
+```
+## Peak picking with optimal parameters
+```{r}
+# Get from campaign json later
+cwp = CentWaveParam(
+  ppm = 6.68,
+  peakwidth = c(3.65, 6.69),
+  noise = 10^5.83,
+  prefilter = c(2, 10^6.21),
+  snthresh = 0,
+  mzdiff = 0.001
+)
+
+peaks = findChromPeaks(pos.data, cwp)
+peaks.beta = chromPeakSummary(peaks, BetaDistributionParam())
+ppsFromBeta(peaks.beta[,'beta_cor'])
+```
+## Peak data checks
+```{r}
+# Takes compound name and ppm threshold and looks up the monoisotopic mass
+# and calculates the mass range
+get.mzr = function(compound.name, ppm = 10) {
+  get_cid(compound.name) |>
+  pull(cid) |>
+  pc_prop('MonoisotopicMass') |>
+  pull(MonoisotopicMass) |>
+  as.numeric() |>
+  mass2mz(adduct = '[M+H]+') |> pluck(1) |>
+  calcPPM(ppm)
+}
+# Caffeine and pcpa mzrs
+caffeine.mzr = get.mzr('caffeine')
+pcpa.mzr = get.mzr('fenclonine')
+
+examples = tibble(
+  name = c('caffeine', 'pcpa'),
+  mzr = list(caffeine.mzr, pcpa.mzr),
+  rtr = list(c(200,230), c(175,215))
+)
+examples
+plot.examples = function(peaks) {
+  par = par(mfrow=c(4,4))
+  for (row in seq_len(nrow(examples))) {
+  map(
+    seq_len(nrow(sampleData(peaks))),
+    ~ {
+      peaks |>
+      filterFile(.) |>
+      chromatogram(rt = unlist(examples[row,'rtr']), mz = unlist(examples[row,'mzr'])) |>
+      plot(
+        main = rownames(sampleData(peaks))[.],
+        sub = examples[row, 'name']
+      )
+    }
+  )
+  }
+  par(par)
+}
+plot.examples(peaks)
+# Merging
+peaks.merged <- refineChromPeaks(
+  peaks,
+  MergeNeighboringPeaksParam(
+    expandRt = 1,
+    expandMz = 0,
+    minProp = 0.9
+  )
+)
+plot.examples(peaks.merged)
+# Big peaks merged. 3rd caffeine peak truncated.
+```
+## Peak grouping
+```{r}
+peaks.grouped <- groupChromPeaks(
+  peaks.merged,
+  PeakDensityParam(
+    binSize = 0.002,
+    bw = 2,
+    minFraction = 0.5,
+    ppm = 9,
+    sampleGroups = coalesce(as.character(sampleData(peaks.merged)$year), 'QC')
+  )
+)
+
+peaks.filled <- fillChromPeaks(peaks.grouped, ChromPeakAreaParam())
+featureDefinitions(peaks.filled, mz = caffeine.mzr, rt=c(200,230))
+plot.examples(peaks.filled) # peak 3 not filled.
+```
+## Results object
+### Imputation, median scaling, Dratio filtering
+```{r}
+na_unidis <- function(x) {
+  na <- is.na(x)
+  if (any(na)) {
+    min <- min(x, na.rm = TRUE)
+    x[na] <- runif(sum(na), min = min / 2, max = min)
+  }
+  x
+}
+
+results.se <- quantify(peaks.filled,
+  method = "sum", value = "into",
+  filled = FALSE
+)
+assays(results.se)$raw_filled <- featureValues(peaks.filled,
+  method = "sum",
+  filled = TRUE
+)
+set.seed(17)
+tmp <- apply(assay(results.se, "raw_filled"), MARGIN = 1, na_unidis)
+assays(results.se)$raw_filled_imp <- t(tmp)
+rm(tmp)
+print(assay(results.se, "raw_filled_imp") |> is.na() |> sum())
+# Peaks filled
+mdns <- apply(assay(results.se, "raw_filled"), MARGIN = 2, median, na.rm = TRUE)
+nf_mdn <- mdns / median(mdns)
+
+assays(results.se)$norm <- sweep(assay(results.se, "raw_filled"),
+  MARGIN = 2,
+  nf_mdn, FUN = "/"
+)
+assays(results.se)$norm_imputed <- sweep(assay(results.se, "raw_filled_imp"),
+  MARGIN = 2, nf_mdn, FUN = "/"
+)
+
+# log2 scale for pca
+pca <- opls(log2(assay(results.se, "norm_imputed")) |> t(), scaleC = "pareto", fig.pdfC = "none")
+names(year.colors)[names(year.colors) == "NA"] <- "QC"
+year.colors
+
+plot(pca, 
+  parPaletteVc = year.colors, 
+  parAsColFcVn = sprintf("%02d", colData(results.se)$year), 
+  plotSubC = "normalized, imputed, pareto scaled")
+
+filter.dratio = DratioFilter(threshold = 0.2,
+  qcIndex = is.na(results.se$year),
+  studyIndex = !is.na(results.se$year),
+  mad = TRUE)
+
+results.filtered = filterFeatures(
+  results.se, filter = filter.dratio, assay = 'norm_imputed')
+
+pca <- opls(log2(assay(results.filtered, "norm_imputed")) |> t(), scaleC = "pareto", fig.pdfC = "none")
+plot(pca, 
+  parPaletteVc = year.colors, 
+  parAsColFcVn = sprintf("%02d", colData(results.filtered)$year), 
+  plotSubC = "normalized, imputed, log2 transformed, pareto scaled, dratio filtered")
+
+results.filtered = results.filtered[, !is.na(results.filtered$year)]
+pca <- opls(log2(assay(results.filtered, "norm_imputed")) |> t(), scaleC = "pareto", fig.pdfC = "none", predI = 3)
+png('plots/pca.png', width = 1600, height = 1200, res = 150)
+plot(pca, 
+  parPaletteVc = year.colors, 
+  parAsColFcVn = sprintf("%02d", colData(results.filtered)$year))
+#  plotSubC = "normalized, imputed, log2 transformed, pareto scaled, dratio filtered, no QCs")
+dev.off()
+
+r1 = cor(log2(assay(results.filtered, 'norm_imputed')) |> t(), getScoreMN(pca)[,1])
+r1 |> head()
+r1[r1[,1] > 0.95,] |> sort()
+getScoreMN(pca)[,1]
+
+#plot(getLoadingMN(pca)[,1], r1, xlab = 'p1 loading', ylab = 'correlation with t1')
+```
+OPLS
+```{r}
+opls.model = opls(log2(assay(results.filtered, 'norm_imputed')) |> t(),
+  colData(results.filtered)$year,
+  scaleC = 'pareto', fig.pdfC = 'none', predI = 1, orthoI = NA, permI = 100)
+png('plots/opls.png', width = 1600, height = 1200, res = 150)
+plot(opls.model,
+  parPaletteVc = year.colors, 
+  parAsColFcVn = sprintf("%02d", colData(results.filtered)$year))
+dev.off()
+
+getVipVn(opls.model) |> sort(decreasing=TRUE) |> head()
+png('plots/vip_hist.png', width = 800, height = 600, res = 150)
+hist(getVipVn(opls.model))
+dev.off()
+
+vips = getVipVn(opls.model)
+scores = getScoreMN(opls.model)
+loadings = getLoadingMN(opls.model)
+scores |> head()
+vips |> head()
+sort(vips,decreasing=TRUE)[1:10]
+
+r.opls = cor(log2(assay(results.filtered, 'norm_imputed')) |> t(), scores[,1])
+r.opls |> head()
+
+r.opls.filtered = r.opls[r.opls[,1]>0.9]
+r.opls.filtered |> length()
+loadings |> head()
+r.opls |> head()
+loadings.r = bind_cols(feature = rownames(loadings), p1.loading = loadings[,'p1'], r = r.opls[,1])
+png('plots/opls_s_plot.png', width=1600, height=1200, res = 150)
+plot(loadings.r$p1.loading, loadings.r$r)
+dev.off()
+# interactive s plot
+plotly::plot_ly(loadings.r, x = ~p1.loading, y = ~r, type = 'scatter',
+  mode = 'markers', text = ~feature, hoverinfo = 'text')
+
+# Grab 9 from each end.
+pos.loadings.r = loadings.r |> filter(r > 0.9) |> slice_max(p1.loading, n=9)
+pos.loadings.r
+age.up.features = featureChromatograms(
+  peaks.filled, features = pos.loadings.r$feature, expandRt=5)
+
+year.colors
+sampleData(peaks.filled)$year
+sample.colors = year.colors[sprintf('%02d', sampleData(peaks.filled)$year)]
+sample.colors
+sample.colors[19:22] = year.colors['QC']
+png('plots/age_features.png', width=1600, height=1200, res=150)
+plot(age.up.features, 
+  col = sample.colors,
+  peakBg = paste0(sample.colors[chromPeaks(age.up.features)[, 'sample']], '15')
+)
+dev.off()
+
+neg.loadings.r = loadings.r |> filter(r < -0.9) |> slice_min(p1.loading, n=9)
+neg.loadings.r
+age.down.features = featureChromatograms(
+  peaks.filled, features = neg.loadings.r$feature, expandRt=5)
+png('plots/age_down_features.png', width=1600, height=1200, res=150)
+plot(age.down.features, 
+  col = sample.colors,
+  peakBg = paste0(sample.colors[chromPeaks(age.down.features)[, 'sample']], '15')
+)
+dev.off()
+```
+## Annotation for important features
+```{r}
+library(AnnotationHub)
+library(MetaboAnnotation)
+library(MsBackendMgf)
+
+ms2.data = peaks.filled |> filterMsLevel(2L)
+ms2.spectra = spectra(ms2.data)
+# Scale peaks so fragments add up to 1
+lengths(ms2.spectra)
+ms2.spectra.s = ms2.spectra[lengths(ms2.spectra) > 1] |> scalePeaks()
+rm(ms2.spectra)
+ms2.spectra.s = setBackend(ms2.spectra.s, MsBackendMemory())
+ms2.spectra.s = applyProcessing(ms2.spectra.s)
+
+important.fts = bind_rows(pos.loadings.r, neg.loadings.r)
+important.fts
+featureArea(peaks.filled) |> head()
+targets = featureArea(peaks.filled)[important.fts$feature,]
+
+targets |> head()
+ms2.fts = apply(targets[,c('rtmin','rtmax','mzmin','mzmax')], MARGIN = 1,
+  FUN = filterRanges, object = ms2.spectra.s, spectraVariables = c('rtime',
+  'precursorMz'))
+ms2.fts
+# Remove features with 0 collected MS2 spectra :(
+ms2.fts = ms2.fts[lengths(ms2.fts) > 0]
+ms2.fts.c = concatenateSpectra(ms2.fts)
+ms2.fts.c$feature = rep(names(ms2.fts), lengths(ms2.fts))
+
+ah = AnnotationHub()
+query(ah, 'MassBank') # Latest record is AH119519, 2024.11
+mb = ah[['AH119519']]
+ms2.ref = Spectra(mb) |> filterPolarity(1L) # positive spectra
+
+ms2.ref = ms2.ref[lengths(ms2.ref) > 1]
+ms2.ref
+
+match.params = CompareSpectraParam(ppm = 10, tolerance = 0.05, 
+  requirePrecursor = TRUE,
+  THRESHFUN = function(x) which(x >= 0.7))
+
+register(SerialParam())
+ms2.matches = matchSpectra(ms2.fts.c, ms2.ref, param = match.params)
+ms2.matches
+# no matches to the 18 features
+targets
+export(ms2.fts.c, MsBackendMgf(), file = 'tea_features.mgf')
+
+# try longer targets to test pipeline
+long.imp.fts = loadings.r |> filter(abs(r) > 0.8) |> slice_max(abs(p1.loading), n=100)
+long.ft.areas = featureArea(peaks.filled)[long.imp.fts$feature,]
+
+long.ms2.fts = apply(long.ft.areas[,c('rtmin','rtmax','mzmin','mzmax')], MARGIN = 1,
+  FUN = filterRanges, object = ms2.spectra.s, spectraVariables = c('rtime',
+  'precursorMz'))
+long.ms2.fts = long.ms2.fts[lengths(long.ms2.fts) > 0]
+long.ms2.fts.c = concatenateSpectra(long.ms2.fts)
+long.ms2.fts.c$feature = rep(names(long.ms2.fts), lengths(long.ms2.fts))
+
+long.ms2.matches = matchSpectra(long.ms2.fts.c, ms2.ref, param = match.params)
+long.ms2.matches
+```
+since no massbank matches, trying gnps which I don't know how to do
+```{r}
+library(curl)
+
+# Getting GNPS library
+gnps.tar = './ALL_GNPS_NO_PROPOGATED_SPLITS.mgf.tar.gz'
+curl_download(
+  url = 'https://external.gnps2.org/gnpslibrary/ALL_GNPS_NO_PROPOGATED_SPLITS.mgf.tar.gz',
+  gnps.tar
+  )
+dir.create('gnps')
+untar(gnps.tar, exdir = 'gnps')
+gnps.files = dir('gnps', pattern = '\\.mgf', full.names = TRUE)
+gnps.files
+ms2.ref = Spectra(gnps.files, source = MsBackendMgf())
+print(object.size(ms2.ref), units = "MB") # 1868.8 Mb? MB?
+# Load to RAM
+ms2.ref = setBackend(ms2.ref, MsBackendMemory())
+print(object.size(ms2.ref), units = "MB") # 2342.5 MB
+```
+Doing all of the features. Annotating only important features is faster but
+the computational time for matching everything is trivial and provides some
+ground truths from known compounds like the methylxanthines and catechins.
+```{r}
+# Need to assign ms2 spectra to features
+# important.fts = bind_rows(pos.loadings.r, neg.loadings.r)
+# important.fts
+all.ms2.fts <- apply(featureArea(peaks.filled)[, c("rtmin", "rtmax", "mzmin", "mzmax")],
+  MARGIN = 1,
+  FUN = filterRanges, object = ms2.spectra.s, spectraVariables = c(
+    "rtime",
+    "precursorMz"
+  )
+)
+# remove features without ms2 spectra
+ms2.fts = all.ms2.fts[lengths(all.ms2.fts) > 0]
+ms2.fts.c = concatenateSpectra(ms2.fts)
+ms2.fts.c$feature = rep(names(ms2.fts), lengths(ms2.fts))
+
+match.params = CompareSpectraParam(ppm = 10, tolerance = 0.05, 
+  requirePrecursor = TRUE,
+  THRESHFUN = function(x) which(x >= 0.7))
+ms2.matches = matchSpectra(ms2.fts.c, ms2.ref, param = match.params)
+
+##### save point
+dir.create('_rds')
+saveRDS(ms2.matches, '_rds/ms2_matches.rds')
+ms2.matches = readRDS('_rds/ms2_matches.rds')
+#####
+ms2.matches
+matchedData(ms2.matches)
+
+ms2.matches.filtered = ms2.matches[whichQuery(ms2.matches)]
+ms2.matches.filtered # filtered query objects down to matched
+
+ms2.matches.results = matchedData(ms2.matches.filtered)
+
+# Use best match and remove extra matches
+ms2.matches.results.split = ms2.matches.results |>
+  split(f = paste(ms2.matches.results$feature, ms2.matches.results$target_INCHI)) |>
+  lapply(function(x) {
+    x[which.max(x$score),]
+  }) |>
+  do.call(what = rbind)
+ms2.matches.results.split.tmp = ms2.matches.results.split
+
+# Testing dplyr version of this
+ms2.matches.results.small = ms2.matches.results |>
+  as_tibble() |>
+  group_by(feature, target_SMILES) |> # why'd i group by target_SMILES?
+  slice_max(score, n = 1, with_ties = FALSE) |>
+  ungroup()
+
+ms2.matches.results.small = ms2.matches.results |>
+  as_tibble() |>
+  group_by(feature) |> # why'd i group by target_SMILES?
+  slice_max(score, n = 1, with_ties = FALSE) |>
+  ungroup()
+
+ms2.matches.results.small
+```
+
+Supplementary: Exploring known compounds
+```{r}
+# 307 for gallocatechin/epigallocatechin
+gc.mzr = get.mzr('epigallocatechin')
+gc.fts = featureDefinitions(peaks.filled, mz = gc.mzr)
+gc.fts.chrom = featureChromatograms(peaks.filled,
+  features = gc.fts |> rownames(),
+  expandRt = 15
+)
+png('plots/(epi)-gallocatechin_ft_plots.png', width=1600, height=1200, res = 300)
+plot(gc.fts.chrom, 
+  col = sample.colors, 
+  peakBg = paste0(sample.colors[chromPeaks(gc.fts.chrom)[,'sample']], '15'))
+dev.off()
+gc.fts |> rownames()
+loadings.r |> filter(feature %in% rownames(gc.fts)) # missing features were filtered out upstream
+```
+(epi)-gallocatechins go down with aging
