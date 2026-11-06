@@ -546,8 +546,8 @@ Figure 5: PPS across peakwidth
 #negative.grid <- read_csv("figures/5/neg_grid_results.csv")
 #positive.grid <- read_csv("figures/5/grid_POS.csv")
 #negative.grid <- read_csv("figures/5/grid_NEG.csv")
-positive.grid <- read_csv("_claude_20260607/constr48/grid/grid_POS.csv")
-negative.grid <- read_csv("_claude_20260607/constr48/grid/grid_NEG.csv")
+positive.grid <- read_csv("_claude_20261007/constr48/grid/grid_POS.csv")
+negative.grid <- read_csv("_claude_20261007/constr48/grid/grid_NEG.csv")
 # check for log messages
 #positive.grid |> filter(!is.na(message) | status != 'ok')
 #negative.grid |> filter(!is.na(message) | status != 'ok')
@@ -651,9 +651,8 @@ steps <- tibble(file = names(spacing), spacing = spacing) |>
     cols_remove = FALSE
   ) |>
   cross_join(tibble(scale = 3:16)) |>
-  mutate(seconds = (scale - 0.5) * 2 * spacing) # TODO double check
+  mutate(seconds = (scale - 0.5) * 2 * spacing)
 
-#best.scales = bind_rows(POS = positive.grid, NEG = negative.grid, .id = 'mode') |>
 fig.5.data
 best.scales <- fig.5.data |>
   slice_max(PPS, by = mode) |>

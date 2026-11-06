@@ -1,0 +1,32 @@
+%%{init: {
+  "theme": "redux", 
+  "layout": "elk", 
+  "flowchart": {
+    "wrappingWidth": 400
+  },
+  "themeVariables": {
+    "fontFamily": "IPAGothic",
+    "clusterBkg": "#fffee9",
+    "fontSize": "18px"
+  }}}%%
+flowchart TD
+  data[("LC/MS QC data")]
+  subgraph goodPP [goodPP]
+    subgraph baybe [BayBE]
+      setup["campaign setup<br>parameters, bounds, constraints<br>objective: maximize PPS"]
+      rand["random recommender<br>(first batch)"]
+      bo["BoTorch recommender<br>(later batches)"]
+      add["add measurements"]
+    end
+    %% &nbsp; padding hack to get xcms out of the way of arrows
+    subgraph xcms ["&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;xcms"]
+      pp@{ shape: processes, label: "findChromPeaks" }
+      bc@{ shape: processes, label: "beta_cor per peak" }
+    end
+    pps["PPS"]
+  end
+  data --> pp
+  setup --> rand --> pp
+  bo --> pp
+  pp --> bc --> pps --> add --> bo
+  pps -. budget reached .-> done(["best settings + saved campaign"])

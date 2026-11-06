@@ -316,49 +316,49 @@ featureArea(peaks.filled) |> head()
 targets = featureArea(peaks.filled)[important.fts$feature,]
 
 targets |> head()
-ms2.fts = apply(targets[,c('rtmin','rtmax','mzmin','mzmax')], MARGIN = 1,
+target.fts = apply(targets[,c('rtmin','rtmax','mzmin','mzmax')], MARGIN = 1,
   FUN = filterRanges, object = ms2.spectra.s, spectraVariables = c('rtime',
   'precursorMz'))
-ms2.fts
-# Remove features with 0 collected MS2 spectra :(
-ms2.fts = ms2.fts[lengths(ms2.fts) > 0]
-ms2.fts.c = concatenateSpectra(ms2.fts)
-ms2.fts.c$feature = rep(names(ms2.fts), lengths(ms2.fts))
+target.fts
+# Remove features with 0 collected MS2 spectra
+target.fts = target.fts[lengths(target.fts) > 0]
+target.fts.c = concatenateSpectra(target.fts)
+target.fts.c$feature = rep(names(target.fts), lengths(target.fts))
 
-ah = AnnotationHub()
-query(ah, 'MassBank') # Latest record is AH119519, 2024.11
-mb = ah[['AH119519']]
-ms2.ref = Spectra(mb) |> filterPolarity(1L) # positive spectra
-
-ms2.ref = ms2.ref[lengths(ms2.ref) > 1]
-ms2.ref
-
-match.params = CompareSpectraParam(ppm = 10, tolerance = 0.05, 
-  requirePrecursor = TRUE,
-  THRESHFUN = function(x) which(x >= 0.7))
-
-register(SerialParam())
-ms2.matches = matchSpectra(ms2.fts.c, ms2.ref, param = match.params)
-ms2.matches
-# no matches to the 18 features
-targets
-export(ms2.fts.c, MsBackendMgf(), file = 'tea_features.mgf')
-
-# try longer targets to test pipeline
-long.imp.fts = loadings.r |> filter(abs(r) > 0.8) |> slice_max(abs(p1.loading), n=100)
-long.ft.areas = featureArea(peaks.filled)[long.imp.fts$feature,]
-
-long.ms2.fts = apply(long.ft.areas[,c('rtmin','rtmax','mzmin','mzmax')], MARGIN = 1,
-  FUN = filterRanges, object = ms2.spectra.s, spectraVariables = c('rtime',
-  'precursorMz'))
-long.ms2.fts = long.ms2.fts[lengths(long.ms2.fts) > 0]
-long.ms2.fts.c = concatenateSpectra(long.ms2.fts)
-long.ms2.fts.c$feature = rep(names(long.ms2.fts), lengths(long.ms2.fts))
-
-long.ms2.matches = matchSpectra(long.ms2.fts.c, ms2.ref, param = match.params)
-long.ms2.matches
+#ah = AnnotationHub()
+#query(ah, 'MassBank') # Latest record is AH119519, 2024.11
+#mb = ah[['AH119519']]
+#ms2.ref = Spectra(mb) |> filterPolarity(1L) # positive spectra
+#
+#ms2.ref = ms2.ref[lengths(ms2.ref) > 1]
+#ms2.ref
+#
+#match.params = CompareSpectraParam(ppm = 10, tolerance = 0.05, 
+#  requirePrecursor = TRUE,
+#  THRESHFUN = function(x) which(x >= 0.7))
+#
+#register(SerialParam())
+#ms2.matches = matchSpectra(ms2.fts.c, ms2.ref, param = match.params)
+#ms2.matches
+## no matches to the 18 features
+#targets
+#export(ms2.fts.c, MsBackendMgf(), file = 'tea_features.mgf')
+#
+## try longer targets to test pipeline
+#long.imp.fts = loadings.r |> filter(abs(r) > 0.8) |> slice_max(abs(p1.loading), n=100)
+#long.ft.areas = featureArea(peaks.filled)[long.imp.fts$feature,]
+#
+#long.ms2.fts = apply(long.ft.areas[,c('rtmin','rtmax','mzmin','mzmax')], MARGIN = 1,
+#  FUN = filterRanges, object = ms2.spectra.s, spectraVariables = c('rtime',
+#  'precursorMz'))
+#long.ms2.fts = long.ms2.fts[lengths(long.ms2.fts) > 0]
+#long.ms2.fts.c = concatenateSpectra(long.ms2.fts)
+#long.ms2.fts.c$feature = rep(names(long.ms2.fts), lengths(long.ms2.fts))
+#
+#long.ms2.matches = matchSpectra(long.ms2.fts.c, ms2.ref, param = match.params)
+#long.ms2.matches
 ```
-since no massbank matches, trying gnps which I don't know how to do
+since no massbank matches, trying gnps
 ```{r}
 library(curl)
 
@@ -377,6 +377,22 @@ print(object.size(ms2.ref), units = "MB") # 1868.8 Mb? MB?
 # Load to RAM
 ms2.ref = setBackend(ms2.ref, MsBackendMemory())
 print(object.size(ms2.ref), units = "MB") # 2342.5 MB
+
+# Filter for positive polarity
+# GNPS stores polarity as IONMODE
+ms2.ref$IONMODE |> unique()
+# Normalize polarity spec
+ion.mode = tolower(trimws(ms2.ref$IONMODE)) # some entries have trailing whitespace
+ms2.ref$polarity = case_when(
+  startsWith(ion.mode, 'pos') ~ 1L,
+  startsWith(ion.mode, 'neg') ~ 0L,
+  .default = NA_integer_
+)
+#ms2.ref$polarity = ms2.ref[grepl('^pos', trimws(ms2.ref$IONMODE), ignore.case = TRUE)]
+ms2.ref$polarity |> unique()
+
+table(ms2.ref$polarity, useNA = 'ifany')
+saveRDS(ms2.ref, '_rds/gnps_polarity.rds')
 ```
 Doing all of the features. Annotating only important features is faster but
 the computational time for matching everything is trivial and provides some
@@ -400,7 +416,13 @@ ms2.fts.c$feature = rep(names(ms2.fts), lengths(ms2.fts))
 match.params = CompareSpectraParam(ppm = 10, tolerance = 0.05, 
   requirePrecursor = TRUE,
   THRESHFUN = function(x) which(x >= 0.7))
-ms2.matches = matchSpectra(ms2.fts.c, ms2.ref, param = match.params)
+
+# Filter GNPS reference spectra for positive polarity
+ms2.ref.pos = ms2.ref[ms2.ref$polarity == 1L]
+rm(ms2.ref)
+bpstop(bpparam())
+register(SerialParam())
+ms2.matches = matchSpectra(ms2.fts.c, ms2.ref.pos, param = match.params)
 
 ##### save point
 dir.create('_rds')
@@ -409,27 +431,27 @@ ms2.matches = readRDS('_rds/ms2_matches.rds')
 #####
 ms2.matches
 matchedData(ms2.matches)
-
+#whichQuery(ms2.matches)
 ms2.matches.filtered = ms2.matches[whichQuery(ms2.matches)]
 ms2.matches.filtered # filtered query objects down to matched
 
 ms2.matches.results = matchedData(ms2.matches.filtered)
 
 # Use best match and remove extra matches
-ms2.matches.results.split = ms2.matches.results |>
-  split(f = paste(ms2.matches.results$feature, ms2.matches.results$target_INCHI)) |>
-  lapply(function(x) {
-    x[which.max(x$score),]
-  }) |>
-  do.call(what = rbind)
-ms2.matches.results.split.tmp = ms2.matches.results.split
-
-# Testing dplyr version of this
-ms2.matches.results.small = ms2.matches.results |>
-  as_tibble() |>
-  group_by(feature, target_SMILES) |> # why'd i group by target_SMILES?
-  slice_max(score, n = 1, with_ties = FALSE) |>
-  ungroup()
+###ms2.matches.results.split = ms2.matches.results |>
+###  split(f = paste(ms2.matches.results$feature, ms2.matches.results$target_INCHI)) |>
+###  lapply(function(x) {
+###    x[which.max(x$score),]
+###  }) |>
+###  do.call(what = rbind)
+###ms2.matches.results.split.tmp = ms2.matches.results.split
+###
+#### Testing dplyr version of this
+###ms2.matches.results.small = ms2.matches.results |>
+###  as_tibble() |>
+###  group_by(feature, target_SMILES) |> # why'd i group by target_SMILES?
+###  slice_max(score, n = 1, with_ties = FALSE) |>
+###  ungroup()
 
 ms2.matches.results.small = ms2.matches.results |>
   as_tibble() |>
@@ -438,6 +460,97 @@ ms2.matches.results.small = ms2.matches.results |>
   ungroup()
 
 ms2.matches.results.small
+```
+## Untargeted matching from important compounds
+```{r}
+target.fts.c$feature |> unique() |> length() # List shorter because fts with 0 MS2 spectra 
+# removed
+#ms2.matches.results.small
+#ms2.matches.results.small |> filter(feature %in% target.fts.c$feature)
+#ms2.matches.results.small |> colnames()
+ms2.matches.results.small |> 
+  filter(feature %in% target.fts.c$feature) |>
+  select(rtime, scanIndex, precursorMz, feature, target_SMILES, target_NAME)
+
+library(readr)
+dir.create('results')
+ms2.matches.results.small |> 
+  filter(feature %in% target.fts.c$feature) |>
+  write_csv('results/ms2_matches_results_small.csv')
+```
+
+## Targeted matching from known compounds
+Includes theanine, caffeine, theobromine, gallic acid, and (epi)-(gallo)catechin(gallates),
+CGAs?
+```{r}
+known.matches <- ms2.matches.results.small |>
+  as_tibble() |>
+  filter(grepl(
+    'caffeine|theobromine|theanine|gallic|chlorogenic|catechin|gallocatechin|theogallin',
+    target_NAME,
+    ignore.case = TRUE
+  ))
+known.matches |> colnames()
+
+library(httr2)
+request('https://npclassifier.gnps2.org/classify') |>
+  req_url_query(smiles = "Cn1cnc2c1c(=O)n(C)c(=O)n2C") |>
+  req_perform() |>
+  resp_body_json(check_type = FALSE) # labels json return as html for some reason
+
+distinct(ms2.matches.results.small, target_SMILES)
+length(ms2.matches.results.small$target_SMILES)
+classes <- distinct(ms2.matches.results.small, target_SMILES) |>
+  mutate(
+    np = map(
+      target_SMILES,
+      ~ {
+        resp = request('https://npclassifier.gnps2.org/classify') |>
+          req_url_query(smiles = .x) |>
+          req_error(is_error = function(resp) FALSE) |>
+          req_perform()
+        if (resp_status(resp) != 200) return(NULL)
+        resp_body_json(resp, check_type = FALSE)
+      }
+    )
+  ) |>
+  unnest_wider(np) |>
+  mutate(across(ends_with('_results'), ~ map_chr(.x, ~ paste(unlist(.x), collapse = ';'))),
+  across(ends_with('_results'), ~ na_if(.x, '')))
+classes
+#classes = classes |>
+#  unnest_wider(np) |>
+#  mutate(across(ends_with('_results'), ~ map_chr(.x, ~ paste(unlist(.x), collapse = ';'))),
+#  across(ends_with('_results'), ~ na_if(.x, '')))
+matches.class.annotated = ms2.matches.results.small |>
+  left_join(classes, by = 'target_SMILES', relationship = 'many-to-one')
+matches.class.annotated |> select(
+    feature, target_NAME, target_SMILES, class_results, superclass_results, pathway_results
+) |> dplyr::count(pathway_results, sort =  TRUE)
+
+matches.class.annotated |>
+  slice_max(score, n = 1, by = feature, with_ties = FALSE) |>
+  inner_join(loadings.r, by = 'feature') |>
+  mutate(category = case_when(
+    grepl('Flavonoids', superclass_results) ~ 'Flavonoids',
+    grepl('Amino acids', pathway_results) ~ 'Amino acids',
+    grepl('Fatty acids', pathway_results) ~ 'Fatty acyls',
+    .default = 'Other'
+  )) |>
+  summarise(n = n(), up = sum(r > 0), down = sum(r < 0), median.r = median(r), .by = category)
+
+matches.class.annotated |>
+  slice_max(score, n = 1, by = feature, with_ties = FALSE) |>
+  inner_join(loadings.r, by = 'feature') |>
+  mutate(category = case_when(
+    grepl('Flavonoids', superclass_results) ~ 'Flavonoids',
+    grepl('Amino acids', pathway_results) ~ 'Amino acids',
+    grepl('Fatty acids', pathway_results) ~ 'Fatty acyls',
+    .default = 'Other'
+  )) |>
+  filter(category=='Flavonoids') |>
+  summarise(n = n(), up = sum(r > 0), down = sum(r < 0), median.r = median(r), .by = isglycoside)
+saveRDS(matches.class.annotated, '_rds/ms2_matches_results_small_annotated.rds')
 ```
 
 Supplementary: Exploring known compounds

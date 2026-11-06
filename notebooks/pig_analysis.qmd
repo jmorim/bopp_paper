@@ -1,0 +1,34 @@
+```{r}
+source('R/functions_baybe.r')
+library(xcms)
+library(MsExperiment)
+library(xcmsVis)
+library(dplyr)
+library(stringr)
+library(ggplot2)
+library(plotly)
+```
+```{r}
+mzml.files = dir('data/pigs/_mzML', full.names = TRUE)
+mzml.files
+
+data = mzml.files[16:56] |> readMsExperiment()
+plot(chromatogram(data))
+gplot(chromatogram(data)) |> ggplotly()
+# Give rtr 74,774
+```
+```{r}
+library(LCMStools)
+library(purrr)
+sample.infos = dir('data/pigs/_d', recursive = TRUE, pattern = 'sample_info.xml',
+  full.names = TRUE)
+metadata = map_dfr(sample.infos, parseSampleInfo)
+View(metadata)
+```
+After goodPP run offline
+```{r}
+pig.campaign <-
+  loadCampaign("campaigns/pigs/pp_campaign_results_seed17_20261025_2238.json")
+
+pig.campaign$measurements |> arrange(desc(PPS)) |> head()
+```

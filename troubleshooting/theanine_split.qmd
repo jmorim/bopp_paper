@@ -1,0 +1,31 @@
+```{r}
+library(xcms)
+peaks.filled = readRDS('troubleshooting/peaks_filled.rds')
+
+featureDefinitions(peaks.filled)[c('FT03204', 'FT03227'), ]
+featureValues(peaks.filled)[c('FT03204', 'FT03227'), ]
+png('plots/ft_175.png', width = 1600, height = 1200, res = 150)
+featureChromatograms(peaks.filled, features = c('FT03204', 'FT03227'),
+  expandRt = 15) |>
+  plot()
+dev.off()
+# Troubleshooting coeluting isomers
+png('plots/ft_175_xic.png', width = 1600, height = 1200, res = 150)
+peaks.filled |>
+  filterFile(1) |>
+  filterRt(rt = c(20,80)) |>
+  filterMz(mz = c(175.1, 175.14)) |>
+  plot(type='XIC')
+dev.off()
+ms2 = spectra(peaks.filled) |>
+  filterMsLevel(2L) |>
+  filterPrecursorMzRange(c(175.1, 175.13))
+tibble(rt = rtime(ms2), precursor = precursorMz(ms2), file = basename(dataOrigin(ms2)))
+png('plots/ft_175_spectra.png', width = 1600, height = 1200, res = 150)
+par(mfrow=c(1,1))
+plotSpectraMirror(ms2[4], ms2[10], ppm = 10)
+dev.off()
+compareSpectra(ms2[4], ms2[10], ppm = 10)
+write.table(peaksData(ms2[4])[[1]], sep = ' ', row.names = FALSE, col.names = FALSE)
+
+```
