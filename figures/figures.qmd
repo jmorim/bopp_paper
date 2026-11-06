@@ -58,34 +58,6 @@ theme.paper = theme_classic(base_size = 9) +
 theme_set(theme.paper)
 ```
 Figure 0: Flowchart
-
-```{mermaid}
-%%{init: {"theme": "neutral", "layout": "elk", "themeVariables": {
-  "fontFamily": "Arial",
-  "clusterBkg": "#fffee9"
-  }}}%%
-flowchart LR
-  data[("LC/MS QC data")]
-  subgraph goodPP [goodPP]
-    subgraph baybe [BayBE]
-      setup["campaign setup<br>parameters, bounds, constraints<br>objective: maximize PPS"]
-      rand["random recommender<br>(first batch)"]
-      bo["BoTorch recommender<br>(later batches)"]
-      add["add measurements"]
-    end
-    subgraph xcms [xcms]
-      pp@{ shape: processes, label: "findChromPeaks" }
-      bc@{ shape: processes, label: "beta_cor per peak" }
-    end
-    pps["PPS"]
-  end
-  data --> pp
-  setup --> rand --> pp
-  bo --> pp
-  pp --> bc --> pps --> add --> bo
-  pps -. budget reached .-> done(["best settings + saved campaign"])
-```
-
 Reference from file
 ```{mermaid}
   %%| file: figures/flow/flow.mmd
