@@ -244,16 +244,16 @@ for (i in seq_len(max.iterations)) {
     data = ms.data,
     batch_size = batch_size
   )
-  cat(
-    i,
-    "R: ",
-    round(sum(gc()[, 2]), digits = 1),
-    " MB | RSS: ",
-    round(
-      as.numeric(system(command = "ps -o rss= -p $PPID", intern = TRUE)) / 1024
-    ),
-    " MB\n"
-  )
+#  cat(
+#    i,
+#    "R: ",
+#    round(sum(gc()[, 2]), digits = 1),
+#    " MB | RSS: ",
+#    round(
+#      as.numeric(system(command = "ps -o rss= -p $PPID", intern = TRUE)) / 1024
+#    ),
+#    " MB\n"
+#  ) Needs to be redone for windows compatability
   write_csv(
     as_tibble(pp.campaign$measurements),
     file.path(outdir, sprintf("pp_campaign_log_%s.csv", ts))
