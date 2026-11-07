@@ -76,6 +76,7 @@ data.regex = parsed$args[1]
 #  full.names = TRUE
 #)
 qc.files = Sys.glob(data.regex)
+print(paste('QC files:', qc.files, sep = '\n'))
 stopifnot('no files match given regex' = length(qc.files) > 0)
 # Important globals
 beta_cor.threshold <- opts$beta_cor_threshold
@@ -114,7 +115,7 @@ if (exists('rtr')) qc.data = qc.data |> filterRt(rtr)
 # Quick detect from mzml file, assuming first is same as others
 # Changes peakwidth badly because my qtof method was hitting a wall
 mzml.header = readLines(qc.files[1], n = 500)
-analyzer.type = if (any(grepl('MS::1000484', mzml.header))) {
+analyzer.type = if (any(grepl('MS:1000484', mzml.header))) {
   'orbitrap'
 } else if (any(grepl('MS:1000084', mzml.header))) {
   'tof'
