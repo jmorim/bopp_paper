@@ -205,17 +205,7 @@ run.iteration <- function(campaign, data, batch_size) {
             'PPS' = PPS
           )
         },
-        error = function(msg) {
-          return(
-            bind_cols(
-              recs[.x, ],
-              'npeaks' = 0,
-              'good.peaks' = 0,
-              'PPS' = 0,
-              'message' = conditionMessage(msg)
-            )
-          )
-        }
+        error = function(msg) stop(msg)
       )
     },
     .options = furrr_options(seed = TRUE)
