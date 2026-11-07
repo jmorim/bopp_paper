@@ -161,7 +161,7 @@ run.iteration <- function(campaign, data, batch_size) {
     ~ {
       tryCatch(
         {
-          inner <- BiocParallel::SnowParam(2)
+          #inner <- BiocParallel::SnowParam(2)
           # Peak finding
           peaks.result <- findChromPeaks(
             data,
@@ -178,8 +178,8 @@ run.iteration <- function(campaign, data, batch_size) {
               ),
               mzdiff = 0.001, #recs[.x, 'mzdiff'],
               noise = 10^recs[.x, 'log_noise']
-            ),
-            BPPARAM = inner
+            )
+            #BPPARAM = inner
           )
           if (!hasChromPeaks(peaks.result)) {
             print(paste0('peak picking failed for: ', recs[.x, ]))
@@ -193,8 +193,8 @@ run.iteration <- function(campaign, data, batch_size) {
           }
           beta.metrics <- chromPeakSummary(
             object = peaks.result,
-            param = BetaDistributionParam(),
-            BPPARAM = inner
+            param = BetaDistributionParam()
+            #BPPARAM = inner
           )
           bc <- beta.metrics[, 'beta_cor']
           PPS = ppsFromBeta(bc = bc, threshold = beta_cor.threshold)
@@ -221,7 +221,7 @@ run.iteration <- function(campaign, data, batch_size) {
 }
 
 ts <- paste0('seed', random.seed, '_', format(Sys.time(), '%Y%m%d_%H%M'))
-plan(strategy = multisession, workers = workers)
+plan(strategy = multisession, workers = batch_size)
 tic()
 for (i in seq_len(max.iterations)) {
 #  while (mem.mb() < 1000 * 4) {
