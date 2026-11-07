@@ -161,7 +161,7 @@ run.iteration <- function(campaign, data, batch_size) {
     ~ {
       tryCatch(
         {
-          inner <- BiocParallel::MulticoreParam(2)
+          inner <- BiocParallel::SnowParam(2)
           # Peak finding
           peaks.result <- findChromPeaks(
             data,
