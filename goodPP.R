@@ -70,11 +70,12 @@ parsed = parse_args(
 )
 opts = parsed$options
 data.regex = parsed$args[1]
-qc.files = dir(
-  path = dirname(data.regex),
-  pattern = basename(data.regex),
-  full.names = TRUE
-)
+#qc.files = dir(
+#  path = dirname(data.regex),
+#  pattern = basename(data.regex),
+#  full.names = TRUE
+#)
+qc.files = Sys.glob(data.regex)
 stopifnot('no files match given regex' = length(qc.files) > 0)
 # Important globals
 beta_cor.threshold <- opts$beta_cor_threshold
