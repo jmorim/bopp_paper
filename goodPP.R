@@ -234,10 +234,10 @@ ts <- paste0('seed', random.seed, '_', format(Sys.time(), '%Y%m%d_%H%M'))
 plan(strategy = multisession, workers = workers)
 tic()
 for (i in seq_len(max.iterations)) {
-  while (mem.mb() < 1000 * 4) {
-    message('waiting for system memory to free up')
-    Sys.sleep(60)
-  } # revisit with more dynamic param
+#  while (mem.mb() < 1000 * 4) {
+#    message('waiting for system memory to free up')
+#    Sys.sleep(60)
+#  } # revisit with more dynamic param
   ms.data = qc.data#[sampleData(qc.data)$mode == ion.mode]
   result <- run.iteration(
     campaign = pp.campaign,
