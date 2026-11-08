@@ -92,7 +92,7 @@ plotProgress <- function(campaign, params, out.dir) {
   #trace = ggplot(m, aes(run, feature.score)) +
   trace <- ggplot2::ggplot(m, ggplot2::aes(run, PPS)) +
     ggplot2::geom_point(alpha = 0.5) +
-    ggplot2::geom_step(aes(y = best), colour = 'firebrick') +
+    ggplot2::geom_step(ggplot2::aes(y = best), colour = 'firebrick') +
     ggplot2::theme_classic()
 
   marginals <- m |>
