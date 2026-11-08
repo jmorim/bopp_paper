@@ -1,17 +1,5 @@
-source('R/functions_xcms.r')
-source('R/functions_baybe.r')
-library(xcms)
-library(stringr)
+library(goodPPpackage)
 library(dplyr)
-library(MsExperiment)
-library(tictoc)
-library(purrr)
-library(furrr)
-library(readr)
-library(ggplot2)
-library(patchwork)
-library(tidyr)
-library(httpgd)
 library(optparse)
 if (interactive()) {
   hgd()
@@ -82,7 +70,7 @@ stopifnot('no files match given regex' = length(qc.files) > 0)
 beta_cor.threshold <- opts$beta_cor_threshold
 random.seed = opts$seed
 max.iterations = opts$budget
-import('baybe.utils.random')$set_random_seed(random.seed)
+reticulate::import('baybe.utils.random')$set_random_seed(random.seed)
 # Set rtr if exists
 if (opts$rtrange != 'none') {
   rtr = as.numeric(str_split_1(opts$rtrange, ','))
@@ -220,7 +208,7 @@ run.iteration <- function(campaign, data, batch_size) {
   list(recommendations = recs, measurements = results)
 }
 
-ts <- paste0('seed', random.seed, '_', format(Sys.time(), '%Y%m%d_%H%M'))
+ts <- paste0(qc.metadata$mode[1], '_seed', random.seed, '_', format(Sys.time(), '%Y%m%d_%H%M'))
 plan(strategy = multisession, workers = batch_size)
 tic()
 for (i in seq_len(max.iterations)) {
@@ -253,7 +241,7 @@ for (i in seq_len(max.iterations)) {
 #  saveCampaign(pp.campaign, out = sprintf('pp_campaign_results_%s.json', ts), overwrite = TRUE)
   saveCampaign(pp.campaign, out = file.path(outdir, sprintf('pp_campaign_results_%s.json', ts)), overwrite = TRUE)
   if (i %% 10 == 0) {
-    plot.progress(pp.campaign)
+    plotProgress(pp.campaign, params = params, out.dir = outdir)
     #    plan(sequential); plan(multisession, workers = 4)
   }
 }

@@ -1,0 +1,50 @@
+# i hate reaching for ^ when typing out exponential functions
+antilog = function(x, base = 10) base^x
+
+# For making expensive functions memory aware
+mem.mb <- function() {
+  as.numeric(sub(
+    pattern = '.*:\\s*([0-9]+) kB',
+    replacement = '\\1',
+    grep(pattern = '^MemAvailable', readLines('/proc/meminfo'), value = TRUE)
+  )) /
+    1024
+}
+
+# Beta score based on regression coefficient to Gaussian profile
+scoreBeta <- function(beta_cor, threshold = 0.85, cap = 3) {
+  nines <- function(r) pmin(-log10(1 - pmax(r, 0)), cap)
+  pmax(nines(beta_cor) - nines(threshold), 0)
+}
+
+# PPS from a beta_cor vector
+ppsFromBeta <- function(bc, threshold = 0.85) {
+  # From original function
+  #PPS <- sum(peak.scores)^2 / (length(bc) + 1)
+  bc[is.na(bc)] <- 0
+  sum(scoreBeta(beta_cor = bc, threshold = threshold))^2 / (length(bc) + 1)
+}
+
+# not called. easier to calculate ppsFromBeta and use downstream
+#ppsFromPeaks <- function(
+#  peaksObject,
+#  threshold = 0.85,
+#  BPPARAM = BiocParallel::SerialParam() # Parallel or serial?
+#) {
+#  stopifnot(hasChromPeaks(peaksObject))
+#  chromPeakSummary(
+#    object = peaksObject,
+#    param = BetaDistributionParam(),
+#    BPPARAM = BPPARAM
+#  )[, 'beta_cor'] |>
+#    ppsFromBeta(threshold = threshold)
+#}
+
+# centWave peakwidth to scale conversion
+peakwidthToScale = function(peakwidth, spacing) round((peakwidth / spacing) / 2)
+
+filterBeta = function(object, cor.t=0.85, snr.t = 0) {
+  beta.scores = chromPeakSummary(object, BetaDistributionParam())
+  good.peaks = which(beta.scores[,'beta_cor'] > cor.t & beta.scores[,'beta_snr'] > snr.t)
+  filterChromPeaks(object, keep = good.peaks)
+}
