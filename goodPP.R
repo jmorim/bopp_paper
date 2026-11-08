@@ -1,9 +1,17 @@
 library(goodPPpackage)
+library(xcms)
+library(MsExperiment)
+library(stringr)
+library(furrr)
+library(readr)
 library(dplyr)
 library(optparse)
 if (interactive()) {
+  library(httpgd)
   hgd()
 }
+
+NCP = reticulate::import('baybe.parameters')$NumericalContinuousParameter
 
 parsed = parse_args(
   positional_arguments = 1,
@@ -77,8 +85,8 @@ if (opts$rtrange != 'none') {
   stopifnot("rtrange must be two numbers in order"= length(rtr)==2 & rtr[2] > rtr[1])
 }
 # computational limiting stuff. linux specific
-cores <- opts$ncores
-workers = max(1L, opts$ncores %/% 2L) # specific to multicoreparam(2) for now
+#cores <- opts$ncores
+#workers = max(1L, opts$ncores %/% 2L) # specific to multicoreparam(2) for now
 batch_size <- opts$batch_size
 # Handle outdir
 dir.create(opts$outdir, recursive = TRUE, showWarnings = TRUE)
@@ -148,8 +156,7 @@ run.iteration <- function(campaign, data, batch_size) {
     seq_len(nrow(recs)),
     ~ {
       tryCatch(
-        {
-          #inner <- BiocParallel::SnowParam(2)
+        expr = {
           # Peak finding
           peaks.result <- findChromPeaks(
             data,
@@ -166,8 +173,8 @@ run.iteration <- function(campaign, data, batch_size) {
               ),
               mzdiff = 0.001, #recs[.x, 'mzdiff'],
               noise = 10^recs[.x, 'log_noise']
-            )
-            #BPPARAM = inner
+            ),
+            BPPARAM = BiocParallel::SerialParam()
           )
           if (!hasChromPeaks(peaks.result)) {
             print(paste0('peak picking failed for: ', recs[.x, ]))
@@ -181,8 +188,8 @@ run.iteration <- function(campaign, data, batch_size) {
           }
           beta.metrics <- chromPeakSummary(
             object = peaks.result,
-            param = BetaDistributionParam()
-            #BPPARAM = inner
+            param = BetaDistributionParam(),
+            BPPARAM = BiocParallel::SerialParam()
           )
           bc <- beta.metrics[, 'beta_cor']
           PPS = ppsFromBeta(bc = bc, threshold = beta_cor.threshold)
@@ -209,8 +216,8 @@ run.iteration <- function(campaign, data, batch_size) {
 }
 
 ts <- paste0(qc.metadata$mode[1], '_seed', random.seed, '_', format(Sys.time(), '%Y%m%d_%H%M'))
-plan(strategy = multisession, workers = batch_size)
-tic()
+plan(strategy = multisession, workers = min(opts$ncores, batch_size))
+tictoc::tic()
 for (i in seq_len(max.iterations)) {
 #  while (mem.mb() < 1000 * 4) {
 #    message('waiting for system memory to free up')
@@ -245,4 +252,4 @@ for (i in seq_len(max.iterations)) {
     #    plan(sequential); plan(multisession, workers = 4)
   }
 }
-toc()
+tictoc::toc()

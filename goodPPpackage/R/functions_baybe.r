@@ -20,6 +20,7 @@
 #RandomRecommender <- baybe.recommenders$RandomRecommender
 
 # TODO make this take a CentWaveParam object instead of NCP parameters
+#' @export
 buildCampaign <- function(
   parameters,
   switch_after = 1L
@@ -69,6 +70,7 @@ buildCampaign <- function(
   return(campaign)
 }
 
+#' @export
 saveCampaign <- function(campaign, out = 'campaign.json', overwrite = FALSE) {
   if (overwrite == FALSE && file.exists(out)) {
     print('uhoh')
@@ -76,10 +78,12 @@ saveCampaign <- function(campaign, out = 'campaign.json', overwrite = FALSE) {
   campaign$to_json(out, overwrite = overwrite)
 }
 
+#' @export
 loadCampaign <- function(serializedCampaignJSON) {
   return(reticulate::import(baybe.campaign)$Campaign$from_json(serializedCampaignJSON))
 }
 
+#' @export
 plotProgress <- function(campaign, params, out.dir) {
   m <- campaign$measurements |>
     dplyr::as_tibble() |>

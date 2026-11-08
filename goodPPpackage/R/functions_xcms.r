@@ -18,6 +18,7 @@ scoreBeta <- function(beta_cor, threshold = 0.85, cap = 3) {
 }
 
 # PPS from a beta_cor vector
+#' @export
 ppsFromBeta <- function(bc, threshold = 0.85) {
   # From original function
   #PPS <- sum(peak.scores)^2 / (length(bc) + 1)
