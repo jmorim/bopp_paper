@@ -104,7 +104,9 @@ plotProgress <- function(campaign, params, out.dir) {
     ggplot2::scale_colour_viridis_c() +
     ggplot2::theme_classic()
 
-  p <- trace / marginals + patchwork::plot_layout(heights = c(1, 2))
+  p <- patchwork::wrap_plots(
+    trace, marginals, ncol = 1, heights = c(1, 2)
+  )
 
   if (interactive()) {
     print(p)
