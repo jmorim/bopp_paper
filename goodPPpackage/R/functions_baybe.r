@@ -125,5 +125,5 @@ plotProgress <- function(campaign, params, out.dir) {
 }
 
 .onLoad <- function(libname, pkgname) {
-  reticulate::py_require('baybe==0.15.0')
+  reticulate::py_require('baybe==0.15.0', 'botorch==0.18.1')
 }
