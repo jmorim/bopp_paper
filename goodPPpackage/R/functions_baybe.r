@@ -123,3 +123,7 @@ plotProgress <- function(campaign, params, out.dir) {
     height = 9
   )
 }
+
+.onLoad <- function(libname, pkgname) {
+  reticulate::py_require('baybe==0.15.0')
+}
