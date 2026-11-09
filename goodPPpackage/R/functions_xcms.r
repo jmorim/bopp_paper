@@ -56,3 +56,52 @@ filterBeta <- function(object, cor.t = 0.85, snr.t = 0) {
   )
   xcms::filterChromPeaks(object, keep = good.peaks)
 }
+
+#' @export
+evaluateSettings <- function(
+  data,
+  settings,
+  threshold = 0.85,
+  BPPARAM = BiocParallel::SerialParam()
+) {
+  peaks_result <- xcms::findChromPeaks(
+    data,
+    param = xcms::CentWaveParam(
+      ppm = settings['ppm.find'], # TODO change dotcase
+      peakwidth = c(
+        settings['min_peakwidth'],
+        settings['max_peakwidth']
+      ),
+      snthresh = 0,
+      prefilter = c(
+        settings['prefilter_scans'],
+        10^settings['log_prefilter_intensity']
+      ),
+      mzdiff = 0.001,
+      noise = 10^settings['log_noise']
+    )
+  )
+  if (!xcms::hasChromPeaks(peaks_result)) {
+    print(paste0('no peaks found for: ', settings))
+    return(dplyr::bind_cols(
+      settings,
+      'npeaks' = 0,
+      'good.peaks' = 0,
+      'PPS' = 0,
+      'message' = 'no peaks found'
+    ))
+  }
+  beta_metrics <- xcms::chromPeakSummary(
+    object = peaks_result,
+    param = xcms::BetaDistributionParam(),
+    BPPARAM = BPPARAM
+  )
+  bc <- beta_metrics[, 'beta_cor']
+  PPS = ppsFromBeta(bc = bc, threshold = beta_cor.threshold)
+  dplyr::bind_cols(
+    settings,
+    'npeaks' = length(bc),
+    'good.peaks' = sum(dplyr::coalesce(bc, 0) > beta_cor.threshold),
+    'PPS' = PPS
+  )
+}
