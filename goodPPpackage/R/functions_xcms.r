@@ -83,7 +83,10 @@ evaluateSettings <- function(
     BPPARAM = BPPARAM
   )
   if (!xcms::hasChromPeaks(peaks_result)) {
-    print(paste0('no peaks found for: ', settings))
+    message(
+      'no peaks found for: ',
+      paste(names(settings), unlist(settings), sep = '=', collapse = ', ')
+    )
     return(dplyr::bind_cols(
       settings,
       'npeaks' = 0,
@@ -98,7 +101,7 @@ evaluateSettings <- function(
     BPPARAM = BPPARAM
   )
   bc <- beta_metrics[, 'beta_cor']
-  PPS = ppsFromBeta(bc = bc, threshold = beta_cor_threshold)
+  PPS <- ppsFromBeta(bc = bc, threshold = beta_cor_threshold)
   dplyr::bind_cols(
     settings,
     'npeaks' = length(bc),
