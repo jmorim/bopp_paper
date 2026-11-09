@@ -42,6 +42,7 @@ ppsFromBeta <- function(bc, threshold = 0.85) {
 #}
 
 # centWave peakwidth to scale conversion
+# for paper only
 peakwidthToScale <- function(peakwidth, spacing) {
   round((peakwidth / spacing) / 2)
 }

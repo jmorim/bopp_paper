@@ -80,7 +80,7 @@ saveCampaign <- function(campaign, out = 'campaign.json', overwrite = FALSE) {
 
 #' @export
 loadCampaign <- function(serializedCampaignJSON) {
-  return(reticulate::import(baybe.campaign)$Campaign$from_json(serializedCampaignJSON))
+  return(reticulate::import('baybe.campaign')$Campaign$from_json(serializedCampaignJSON))
 }
 
 #' @export
