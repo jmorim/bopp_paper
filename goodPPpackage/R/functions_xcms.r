@@ -1,5 +1,5 @@
 # i hate reaching for ^ when typing out exponential functions
-antilog = function(x, base = 10) base^x
+antilog <- function(x, base = 10) base^x
 
 # For making expensive functions memory aware
 mem.mb <- function() {
@@ -42,10 +42,17 @@ ppsFromBeta <- function(bc, threshold = 0.85) {
 #}
 
 # centWave peakwidth to scale conversion
-peakwidthToScale = function(peakwidth, spacing) round((peakwidth / spacing) / 2)
+peakwidthToScale <- function(peakwidth, spacing) {
+  round((peakwidth / spacing) / 2)
+}
 
-filterBeta = function(object, cor.t=0.85, snr.t = 0) {
-  beta.scores = chromPeakSummary(object, BetaDistributionParam())
-  good.peaks = which(beta.scores[,'beta_cor'] > cor.t & beta.scores[,'beta_snr'] > snr.t)
-  filterChromPeaks(object, keep = good.peaks)
+filterBeta <- function(object, cor.t = 0.85, snr.t = 0) {
+  beta.scores <- xcms::chromPeakSummary(
+    object,
+    param = xcms::BetaDistributionParam()
+  )
+  good.peaks <- which(
+    beta.scores[, 'beta_cor'] > cor.t & beta.scores[, 'beta_snr'] > snr.t
+  )
+  xcms::filterChromPeaks(object, keep = good.peaks)
 }
