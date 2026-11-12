@@ -114,9 +114,8 @@ plotProgress <- function(campaign, params, out.dir) {
   dir.create(out.dir) # Move this, make param in Campaign obj for campaign/plots dir
   ggplot2::ggsave(
     sprintf(
-      '%s/progress_%s.pdf',
-      out.dir,
-      format(Sys.time(), '%Y%m%d_%H%M%S')
+      '%s/progress.pdf',
+      out.dir
     ),
     p,
     width = 12,
