@@ -42,11 +42,13 @@ baybe.objectives = import('baybe.objectives')
 baybe.recommenders = import('baybe.recommenders')
 Campaign = import('baybe.campaign')
 
+library(goodPPpackage)
+
 antilog = function(x, base = 10) base^x
 # Globals
 beta_cor.threshold = 0.85
 
-theme.paper = theme_classic(base_size = 9) +
+theme.paper = theme_classic(base_size = 9, base_family = 'IPAGothic') +
   theme(
     strip.background = element_blank(),
     panel.background = element_rect(fill = 'grey98', color = NA),
@@ -108,9 +110,11 @@ ggsave(
 
 Figure 2: Shape score against manual labels ?
 
-Figure 2.5: Basic convergence plots
+Figure 2.5: Convergence plots
 ```{r}
-convergence.files <- dir(".", pattern = "\\w+constr48\\w+.json")
+#convergence.files <- dir(".", pattern = "\\w+constr48\\w+.json")
+convergence.files <- dir("./campaigns/seeds_for_paper", pattern = "\\.json$",
+  full.names = TRUE)
 convergence.files
 # Filter for POS only while NEG runs
 # convergence.files = convergence.files[convergence.files |> str_detect('POS')]
@@ -134,31 +138,31 @@ campaigns <- campaigns |>
   ) |>
   group_by(mode) |>
   mutate(
-    pc = 100 * PPS / max(PPS), 
+    pc = 100 * PPS / max(PPS),
     pc.best = 100 * best / max(PPS),
     converged = pc.best >= 99
   ) |>
   ungroup()
 
 campaigns |> tail()
-campaign.opts = campaigns |>
-  group_by(seed, mode) |> 
+campaign.opts <- campaigns |>
+  group_by(seed, mode) |>
   slice_max(PPS, n = 1, with_ties = FALSE) |>
   arrange(desc(mode), seed) |>
   ungroup()
 campaign.opts
 campaign.opts |>
   mutate(noise = antilog(log_noise))
-campaign.speed = campaigns |>
+campaign.speed <- campaigns |>
   group_by(seed, mode) |>
   summarize(
     evals.to.target = if (any(converged)) min(evals[converged]) else NA,
-    .groups = 'drop'
+    .groups = "drop"
   ) |>
   arrange(desc(mode), evals.to.target)
 campaign.speed
-campaign.speed.summary = campaign.speed |> 
-  group_by(mode) |> 
+campaign.speed.summary <- campaign.speed |>
+  group_by(mode) |>
   summarize(
     mean.ttt = mean(evals.to.target),
     sd.ttt = sd(evals.to.target)
@@ -172,12 +176,12 @@ fig.convergence <- ggplot(campaigns, aes(x = evals, y = pc, color = seed)) +
   geom_hline(
     yintercept = 100,
     linetype = 1,
-    color = 'gray40'
+    color = "gray40"
   ) +
   geom_hline(
     yintercept = 99,
     linetype = 2,
-    color = 'gray40'
+    color = "gray40"
   ) +
   coord_cartesian(ylim = c(85, 100.5)) +
   facet_wrap(
@@ -185,66 +189,70 @@ fig.convergence <- ggplot(campaigns, aes(x = evals, y = pc, color = seed)) +
     labeller = as_labeller(c(POS = "Positive mode", NEG = "Negative mode"))
   ) +
   labs(
-    x = 'Evaluations (4 per batch)',
-    y = 'PPS (% of best found)'
+    x = "Evaluations (4 per batch)",
+    y = "PPS (% of best found)"
   ) +
   theme(
     legend.position = "bottom"
   )
 fig.convergence
 
-marg.df = campaigns |>
+marg.df <- campaigns |>
   pivot_longer(
     c(ppm.find, min_peakwidth, max_peakwidth, log_noise, prefilter_scans, log_prefilter_intensity),
-    names_to = 'parameter', values_to = 'value'
+    names_to = "parameter", values_to = "value"
   ) |>
   mutate(
-    mode = factor(mode, c('POS', 'NEG')),
-    parameter = factor(parameter,
-      c('min_peakwidth', 'max_peakwidth', 'ppm.find', 'log_noise', 
-      'log_prefilter_intensity', 'prefilter_scans')),
+    mode = factor(mode, c("POS", "NEG")),
+    parameter = factor(
+      parameter,
+      c(
+        "min_peakwidth", "max_peakwidth", "ppm.find", "log_noise",
+        "log_prefilter_intensity", "prefilter_scans"
+      )
+    ),
   )
 marg.df |> head()
 marg.df |> nrow()
 
-fig.marginals = ggplot(marg.df, aes(value, pc, color = seed)) +
+fig.marginals <- ggplot(marg.df, aes(value, pc, color = seed)) +
   geom_point(size = 0.6, alpha = 0.2) +
-  guides(color = 'none') +
+  guides(color = "none") +
   facet_grid(
     mode ~ parameter,
-    scales = 'free_x',
+    scales = "free_x",
     labeller = labeller(
-      mode = c(POS = 'Positive mode', NEG = 'Negative mode'),
+      mode = c(POS = "Positive mode", NEG = "Negative mode"),
       parameter = as_labeller(c(
-        log_noise = 'log noise',
-#        log_prefilter_intensity = 'log[10]~prefilter~intensity',
-        log_prefilter_intensity = 'log prefilter int.',
-        prefilter_scans = 'prefilter\nscans',
-        min_peakwidth = 'min\npeakwidth (s)',
-        max_peakwidth = 'max\npeakwidth (s)',
-        ppm.find = 'ppm'
+        log_noise = "log noise",
+        #        log_prefilter_intensity = 'log[10]~prefilter~intensity',
+        log_prefilter_intensity = "log\nprefilter\nint.",
+        prefilter_scans = "prefilter\nscans",
+        min_peakwidth = "min\npeakwidth\n(s)",
+        max_peakwidth = "max\npeakwidth\n(s)",
+        ppm.find = "ppm"
       ))
     )
   ) +
   labs(
     x = NULL,
-    y = 'PPS (% of best found)'
+    y = "PPS (% of best found)"
   ) +
   scale_x_continuous(breaks = ~ pretty(.x, n = 4))
 fig.marginals
 
-fig.convergence.total = (fig.convergence / fig.marginals) +
-  plot_layout(guides = 'collect') +
-  plot_annotation(tag_levels = 'a') &
+fig.convergence.total <- (fig.convergence / fig.marginals) +
+  plot_layout(guides = "collect") +
+  plot_annotation(tag_levels = "a") &
   theme(
-    legend.position = 'bottom'
+    legend.position = "bottom"
   )
 fig.convergence.total
 
 dir.create("figures/convergence", showWarnings = FALSE)
 ggsave("figures/convergence/plot.pdf",
   plot = fig.convergence.total, width = 5.167, height = 6.889,
-  units = 'in', device = cairo_pdf
+  units = "in", device = cairo_pdf
 )
 ```
 
@@ -530,8 +538,303 @@ ake the target wording consistent. It’s “99% optimum” on the left and “9
 [x] - Fix right labels leading 0s
 [ ] - geom_points for campaign points
 
+# Figure 5
 //Figure 5: Seconds to scales conversion issues with centWave
 Figure 5: PPS across peakwidth
+refactor with seed campaign data
+## Staircase/scales/peakwidth
+```{r}
+peakwidthToScale <- function(peakwidth, spacing) {
+  round((peakwidth / spacing) / 2) # e.g. pw 4 at 0.4 spacing -> 5
+}
+campaigns |> head()
+# Peakwidth -> scales discretization figure
+files <- dir(path = '_mzML', pattern = 'QC\\d+\\.mzML$', full.names = TRUE)
+spacing <- map_dbl(
+  files,
+  ~ {
+    sp <- Spectra(.) |> filterMsLevel(1L) |> filterRt(c(25, 480))
+    mean(diff(rtime(sp)))
+  }
+) |>
+  set_names(basename(files))
+spacing
+steps <- tibble(
+  file = names(spacing),
+  spacing = spacing,
+) |>
+  separate_wider_delim(
+    file,
+    '_',
+    names = c('mode', 'condition', 'QC'),
+    cols_remove = FALSE
+  ) |>
+  cross_join(tibble(scale = 3:16)) |>
+  mutate(seconds = (scale - 0.5) * 2 * spacing)
+steps
+campaigns |> head()
+best_pws_df <- campaigns |>
+  slice_max(PPS, by = c(mode, seed), n = 1) |>
+  select(mode, seed, min_peakwidth, max_peakwidth) |>
+  pivot_longer(
+    c(min_peakwidth, max_peakwidth),
+    names_to = 'bound',
+    values_to = 'seconds'
+  )
+# remember different seeds can have different opt peakwidths
+best_pws_df
+# Need to convert the seconds column to scales for figure
+# Can't do that because... each file has different mean spacing, so different
+# thresholds for seconds to scales
+best_pws_spacing <- best_pws_df |>
+  left_join(distinct(steps, mode, file, spacing), by = 'mode',
+    relationship = 'many-to-many') |>
+  mutate(scale = peakwidthToScale(seconds, spacing))
+best_pws_spacing
+# end data
+
+# colors for each ion mode
+mode.colors <- scale_color_manual(
+  values = c(POS = 'firebrick', NEG = 'gray10'),
+  labels = ~ sprintf('%s, spacing %.3f\u2013%.3f s',
+    c(POS = 'positive', NEG = 'negative')[.],
+    tapply(steps$spacing, steps$mode, min)[.],
+    tapply(steps$spacing, steps$mode, max)[.])
+)
+# figure
+fig.5.steps <- ggplot(data = steps, aes(x=seconds, y = scale, color = mode,
+  group = file)) +
+  geom_abline(
+    data = ~ distinct(., file, mode, spacing),
+    aes(slope = 1 / (2 * spacing), intercept = 0, color = mode),
+    linetype = 2,
+    linewidth = 0.5,
+    alpha = 0.4
+  ) +
+  geom_step(direction = 'hv', linewidth = 0.8, alpha = 0.7) +
+  geom_point(
+    data = best_pws_spacing,
+    aes(x = seconds, y = scale, color = mode, shape = seed),
+    inherit.aes = FALSE,
+    size = 4
+  ) +
+  scale_fill_manual(
+    values = c(POS = 'firebrick', NEG = 'gray10'),
+    guide = 'none'
+  ) +
+  mode.colors +
+#  scale_color_manual(
+#    values = c(POS = 'firebrick', NEG = 'gray10'),
+#    labels = ~ sprintf(
+#      "%s, spacing %.3f\u2013%.3f s",
+#      c(POS = 'positive', NEG = 'negative')[.],
+#      tapply(steps$spacing, steps$mode, min)[.],
+#      tapply(steps$spacing, steps$mode, max)[.]
+#    )
+#  ) +
+  scale_y_continuous(breaks = 3:10) +
+  coord_cartesian(xlim = c(2.5, 8), ylim = c(3, 12), expand = FALSE) +
+  labs(x = 'peakwidth bound (s)', y = 'centWave scale', color = NULL) +
+#  guides(color = guide_legend(ncol = 1)) +
+  guides(color = 'none') +
+  theme(
+    legend.position = 'inside',
+    legend.position.inside = c(0.02, 0.98),
+    legend.justification = c(0, 1)
+  )
+#  geom_point(
+#    data = best_pws_df,
+#    aes(seconds, y = )
+#  )
+fig.5.steps
+```
+
+## Peakwidth sweep at optimum
+### Generating sweep data
+No seed averaging data. just takes the best settings from experiments
+```{r}
+settings.cols <- c(
+  "ppm.find", "min_peakwidth", "max_peakwidth", "prefilter_scans",
+  "log_prefilter_intensity", "log_noise"
+)
+best <- campaigns |> slice_max(PPS, n = 1, by = mode)
+
+sweep.settings <- bind_rows(
+  min_peakwidth = best |>
+    select(-min_peakwidth) |>
+    cross_join(tibble(min_peakwidth = seq(2, 6.5, by = 0.05))),
+  max_peakwidth = best |>
+    select(-max_peakwidth) |>
+    cross_join(tibble(max_peakwidth = seq(3, 10, by = 0.05))),
+  .id = "sweep"
+) |>
+  filter(max_peakwidth > min_peakwidth)
+
+data.by.mode <- map(
+  c(POS = "POS", NEG = "NEG"),
+  ~ readMsExperiment(Sys.glob(sprintf("_mzML/%s_*QC*.mzML", .x))) |>
+    filterRt(c(25, 480))
+)
+
+sweep.file <- "figures/5/peakwidth_sweeps.csv"
+if (!file.exists(sweep.file)) {
+  plan(multicore, workers = 12)
+  sweep.results <- future_map(seq_len(nrow(sweep.settings)), ~ {
+    s <- sweep.settings[.x, ]
+    evaluateSettings(
+      data.by.mode[[s$mode]],
+      s[settings.cols],
+      beta_cor_threshold = 0.85
+    ) |>
+      mutate(mode = s$mode, sweep = s$sweep)
+  }) |>
+    list_rbind()
+  plan(sequential)
+  write_csv(sweep.results, sweep.file)
+}
+sweep.results <- read_csv(sweep.file)
+sweep.results
+```
+### Figure generation
+```{r}
+sweep.data <- sweep.results |>
+  mutate(
+    seconds = if_else(
+      sweep == "min_peakwidth",
+      min_peakwidth,
+      max_peakwidth
+    )
+  )
+pps_range <- range(sweep.data$PPS)
+# npeaks by scale setting vars
+npeaks.range <- range(sweep.data$npeaks)
+b <- diff(npeaks.range) / diff(pps_range)
+a <- npeaks.range[1] - b * pps_range[1]
+
+fig.5.sweep = ggplot(
+  sweep.data,
+  aes(
+    x = seconds,
+    y = PPS,
+    color = mode,
+    group = interaction(mode, sweep),
+    linetype = sweep
+  )
+) +
+  geom_step(
+    direction = "mid",
+    linewidth = 1.1
+  ) +
+  mode.colors +
+  #scale_color_manual(values = c(POS = "firebrick", NEG = "gray10"), guide = 'none') +
+  scale_linetype_manual(
+    values = c(min_peakwidth = "solid", max_peakwidth = "22"),
+    labels = c(min_peakwidth = 'lower bound varied',
+      max_peakwidth = 'upper bound varied')
+  ) +
+  coord_cartesian(xlim = c(2.5, 8), ylim = c(0, 1400), expand = FALSE) +
+  labs(x = "peakwidth bound (s)", color = NULL, linetype = NULL) +
+  guides(linetype = guide_legend(position = 'inside')) +
+  theme(
+    legend.position = "bottom",
+    legend.position.inside = c(0.8, 0.5)
+  )
+```
+### Patchwork figures together
+```{r}
+fig.5 = fig.5.steps / fig.5.sweep +
+  plot_annotation(tag_levels = 'a')
+fig.5
+
+ggsave(
+  'figures/5/fig5_4_0_0.pdf',
+  plot = fig.5,
+  width = 5.167,
+  height = 6.5,
+  device = cairo_pdf
+)
+```
+```{r}
+# PPS by peakwidth at one fixed bound, showing stepwise results
+pos.qc.files <- files[str_detect(files, 'POS')]
+pos.qc.files
+#sweep.file <- 'figures/5/peakwidth_sweeps.csv'
+sweep.file <- 'figures/5/peakwidth_sweeps_constr48.csv'
+if (!file.exists(sweep.file)) {
+  # ~ 1 hr on 4 cores
+  status <- system2('Rscript', 'figures/5/sweep.r')
+  stopifnot(status == 0, file.exists(sweep.file))
+}
+sweep.results <- read_csv(sweep.file)
+
+sweep.data <- sweep.results |>
+  mutate(
+    seconds = if_else(
+      sweep == 'min_peakwidth',
+      min_peakwidth,
+      max_peakwidth
+    )
+  )
+# For second y axis plotting
+pps.range <- range(sweep.data$PPS)
+npeaks.range <- range(sweep.data$npeaks)
+#b = diff(pps.range) / diff(npeaks.range)
+#a = pps.range[1] - b * npeaks.range[1]
+b <- diff(npeaks.range) / diff(pps.range)
+a <- npeaks.range[1] - b * pps.range[1]
+fig.5.c <- ggplot(sweep.data, aes(x = seconds, color = sweep)) +
+  geom_step(
+    aes(y = npeaks, linetype = 'number of peaks'),
+    direction = 'mid',
+    linewidth = 1.1
+  ) +
+  geom_step(
+    aes(y = a + b * PPS, linetype = 'PPS'),
+    direction = 'mid',
+    linewidth = 1.1
+  ) +
+  scale_y_continuous(
+    name = 'number of peaks',
+    sec.axis = sec_axis(~ (. - a) / b, name = 'PPS')
+  ) +
+  scale_linetype_manual(
+    values = c(PPS = '22', 'number of peaks' = 'solid')
+  ) +
+  guides(
+    linetype = guide_legend(
+      override.aes = list(color = 'gray20', linewidth = 0.8)
+    )
+  ) +
+  labs(x = 'peakwidth bound (s)', color = NULL, linetype = NULL) +
+  theme(
+    legend.position = 'inside',
+    legend.position.inside = c(0.7, 0.3),
+    legend.text = element_text(size = 11)
+  ) # polish legend, might be able to go next to axes labels
+# Intermediate values (lil nubbins) occur where the four files cross a scale boundary
+# at slightly different peakwidth values, since each file is converted with
+# its own mean spacing.
+##
+
+# Patch together
+# rearrange so fig 5 a is on the bottom since it's the payoff
+#fig.5 = (patchwork::wrap_plots(fig.5.b, fig.5.c, fig.5.a, ncol = 2))
+fig.5 <- ((fig.5.b | fig.5.c) / fig.5.a) +
+  plot_annotation(tag_levels = 'A')
+#theme(legend.position = 'bottom') |
+#  fig.4.c) +
+#  plot_layout(widths = c(2, 1), guides = 'collect') &
+#  theme(legend.position='bottom')
+fig.5
+ggsave(
+  'figures/5/fig5_3_1_0.pdf',
+  plot = fig.5,
+  width = 12,
+  height = 8,
+  device = cairo_pdf
+)
+```
+old
 ```{r}
 # TODO: make code for generating the two grid result files
 # Random-seed search data
@@ -548,6 +851,37 @@ Figure 5: PPS across peakwidth
 #negative.grid <- read_csv("figures/5/grid_NEG.csv")
 positive.grid <- read_csv("_claude_20261007/constr48/grid/grid_POS.csv")
 negative.grid <- read_csv("_claude_20261007/constr48/grid/grid_NEG.csv")
+
+convergence.files <- dir("./campaigns/seeds_for_paper", pattern = "\\.json$",
+  full.names = TRUE)
+convergence.files
+# Filter for POS only while NEG runs
+# convergence.files = convergence.files[convergence.files |> str_detect('POS')]
+campaigns <- map_dfr(convergence.files, ~ {
+  campaign <- loadCampaign(.)
+  measurements <- campaign$measurements
+  bind_cols(
+    mode = str_extract(., "POS|NEG"),
+    seed = str_extract(., "seed\\d+") |> str_replace("seed", ""),
+    measurements
+  )
+})
+# plotProgress(campaigns)
+campaigns <- campaigns |>
+  group_by(seed, mode) |>
+  mutate(
+    evals = row_number(),
+    best = cummax(PPS),
+  ) |>
+  group_by(mode) |>
+  mutate(
+    pc = 100 * PPS / max(PPS),
+    pc.best = 100 * best / max(PPS),
+    converged = pc.best >= 99
+  ) |>
+  ungroup()
+campaigns |> head()
+campaigns |> tail()
 # check for log messages
 #positive.grid |> filter(!is.na(message) | status != 'ok')
 #negative.grid |> filter(!is.na(message) | status != 'ok')
