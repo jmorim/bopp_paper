@@ -3118,3 +3118,12 @@ scales = seq(from = scalerange[1], to = scalerange[2], by = 2)
 scales
 scales |> is.vector()
 ```
+
+Post refactor and packaging
+```{r}
+library(goodPPpackage)
+pos.data = Sys.glob('data/_mzML/POS*QC*.mzML') |>
+  MsExperiment::readMsExperiment() |>
+  xcms::filterRt(c(25, 480))
+runCampaign(data = pos.data, seed=17L, out_dir = 'campaigns/refactor_test_windows/seed_17')
+```

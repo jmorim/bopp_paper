@@ -88,7 +88,8 @@ runCampaign <- function(
       )
       saveCampaign(
         campaign,
-        out = file.path(out_dir, 'campaign.json')
+        out = file.path(out_dir, 'campaign.json'),
+        overwrite = TRUE
       )
       if (i %% 10 == 0 || i == budget) {
         plotProgress(campaign, params = params, out.dir = out_dir)
