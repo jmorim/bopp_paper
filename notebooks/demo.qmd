@@ -3138,12 +3138,12 @@ library(goodPPpackage)
 pos.data <- Sys.glob('_mzML/POS*QC*.mzML') |>
   MsExperiment::readMsExperiment() |>
   xcms::filterRt(c(25, 480))
-plan(multisession, workers = 4)
+plan(multisession, workers = 14)
 test.campaign <- runCampaign(
   data = pos.data,
   seed = 17L,
-  budget = 100,
-  out_dir = 'campaigns/refactor_test_linux/parallel',
+  budget = 2,
+  out_dir = 'campaigns/refactor_test_linux/parallel_14',
   overwrite = TRUE
 )
 ```
@@ -3151,3 +3151,7 @@ rough notes
 100 evals with plan workers 4 was 6151 sec
 - changed SerialParam/BPPARAM to bpparam() in functions_xcms.r
 now 6160 sec.
+Batches of 2 after parallel refactor on 11/12/2026
+- first one, did not print PPS results. took 89 sec
+- fixed, reran, took 89 sec
+Change to workers = 16
