@@ -116,7 +116,10 @@ runIteration <- function(campaign, data, batch_size, beta_cor_threshold) {
   scores <- split(bcs, tasks$rec) |>
     purrr::map(~ scorePeaks(unlist(.x), beta_cor_threshold)) |>
     dplyr::bind_rows()
-  campaign$add_measurements(dplyr::bind_cols(recs, scores))
+  results <- dplyr::bind_cols(recs, scores)
+  print('Results:')
+  print(results)
+  campaign$add_measurements(results)
 }
 
 # have to rewrite this shit because it all needs to be abstracted to parallelize
