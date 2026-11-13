@@ -74,6 +74,7 @@ runCampaign <- function(
 
   params <- campaign$searchspace$continuous$parameter_names |> unlist()
   best <- 0
+  start <- Sys.time()
   cli::cli_progress_bar(
     total = budget,
     format = paste(
@@ -106,6 +107,9 @@ runCampaign <- function(
     cli::cli_progress_update()
   }
   cli::cli_progress_done()
+  cli::cli_alert_success(
+    'Finished {budget} batches in {format(round(Sys.time() - start))}'
+  )
   return(campaign)
 }
 
