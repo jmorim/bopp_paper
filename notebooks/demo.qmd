@@ -3136,6 +3136,25 @@ test.campaign <- runCampaign(
   overwrite = TRUE
 )
 ```
+Random switchover tests
+```{r}
+library(goodPPpackage)
+runs <- tidyr::expand_grid(seed = 17:19, switch_after = c(2L, 4L, 8L, 16L, 32L))
+future::plan(future::multisession, workers = 16)
+furrr::future_walk2(
+  runs$seed,
+  runs$switch_after,
+  ~ {
+    runCampaign(
+      pos.data,
+      budget = 200L,
+      seed = .x,
+      switch_after = .y,
+      out_dir = sprintf('campaigns/switch_afters/after_%d/seed_%d', .y, .x)
+    )
+  }
+)
+```
 on linux
 ```{r}
 library(goodPPpackage)
