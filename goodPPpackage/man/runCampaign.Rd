@@ -21,25 +21,25 @@ runCampaign(
 )
 }
 \arguments{
-\item{data}{MsExperiment objects to use as data}
+\item{data}{MsExperiment objects to use as data.}
 
-\item{lower}{CentWaveParam for lower bound of search}
+\item{lower}{CentWaveParam for lower bound of search.}
 
-\item{upper}{CentWaveParam for upper bound of search}
+\item{upper}{CentWaveParam for upper bound of search.}
 
-\item{beta_cor_threshold}{Number specifying beta_cor value at which peak scores 0}
+\item{beta_cor_threshold}{Number specifying beta_cor value at which peak scores 0.}
 
-\item{budget}{Number of batches to run}
+\item{budget}{Number of batches to run.}
 
-\item{batch_size}{How many parameter sets to recommend per batch}
+\item{batch_size}{How many parameter sets to recommend per batch.}
 
-\item{seed}{Number for the random seed to reproduce the random part of search}
+\item{seed}{Number for the random seed to reproduce the random part of search.}
 
 \item{switch_after}{Number of batches that use random recommendations before
-switching to the BoTorch recommender}
+switching to the BoTorch recommender.}
 }
 \value{
-Campaign object
+Campaign object.
 }
 \description{
 Run a BayBE optimization campaign with given data and centWave parameter
