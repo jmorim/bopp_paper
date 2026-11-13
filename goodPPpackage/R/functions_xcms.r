@@ -58,12 +58,61 @@ filterBeta <- function(object, cor.t = 0.85, snr.t = 0) {
   xcms::filterChromPeaks(object, keep = good.peaks)
 }
 
+calcBetas <- function(
+  data,
+  settings
+) {
+  peaks_result <- xcms::findChromPeaks(
+    object = data,
+    param = xcms::CentWaveParam(
+      ppm = settings[['ppm.find']],
+      peakwidth = c(
+        settings[['min_peakwidth']],
+        settings[['max_peakwidth']]
+      ),
+      snthresh = 0,
+      prefilter = c(
+        settings[['prefilter_scans']],
+        10^settings[['log_prefilter_intensity']]
+      ),
+      mzdiff = 0.001,
+      noise = 10^settings[['log_noise']]
+    ),
+    BPPARAM = BiocParallel::SerialParam()
+  )
+  if (!xcms::hasChromPeaks(peaks_result)) {
+    message(
+      'no peaks found for: ',
+      paste(names(settings), unlist(settings), sep = '=', collapse = ', ')
+    )
+    return(numeric(0))
+  }
+  beta_metrics <- xcms::chromPeakSummary(
+    object = peaks_result,
+    param = xcms::BetaDistributionParam(),
+    BPPARAM = BiocParallel::SerialParam()
+  )
+  bc <- beta_metrics[, 'beta_cor']
+  return(bc)
+}
+
+scorePeaks <- function(
+  bcs,
+  beta_cor_threshold = 0.85
+) {
+  dplyr::tibble(
+    npeaks = length(bcs),
+    good.peaks = sum(dplyr::coalesce(bcs, 0) > beta_cor_threshold),
+    PPS = ppsFromBeta(bcs, threshold = beta_cor_threshold)
+  )
+}
+
 #' @export
 evaluateSettings <- function(
   data,
   settings,
   beta_cor_threshold = 0.85,
-  BPPARAM = BiocParallel::SerialParam()
+  BPPARAM = BiocParallel::bpparam()
 ) {
   peaks_result <- xcms::findChromPeaks(
     data,
@@ -81,7 +130,7 @@ evaluateSettings <- function(
       mzdiff = 0.001,
       noise = 10^settings[['log_noise']]
     ),
-    BPPARAM = BPPARAM
+    BPPARAM = BiocParallel::bpparam()
   )
   if (!xcms::hasChromPeaks(peaks_result)) {
     message(
@@ -99,7 +148,7 @@ evaluateSettings <- function(
   beta_metrics <- xcms::chromPeakSummary(
     object = peaks_result,
     param = xcms::BetaDistributionParam(),
-    BPPARAM = BPPARAM
+    BPPARAM = BiocParallel::bpparam()
   )
   bc <- beta_metrics[, 'beta_cor']
   PPS <- ppsFromBeta(bc = bc, threshold = beta_cor_threshold)

@@ -1,16 +1,16 @@
 #' Run a BayBE optimization campaign with given data and centWave parameter
 #' bounds.
 #'
-#' @param data MsExperiment objects to use as data
-#' @param lower CentWaveParam for lower bound of search
-#' @param upper CentWaveParam for upper bound of search
-#' @param beta_cor_threshold Number specifying beta_cor value at which peak scores 0
-#' @param budget Number of batches to run
-#' @param batch_size How many parameter sets to recommend per batch
-#' @param seed Number for the random seed to reproduce the random part of search
+#' @param data MsExperiment objects to use as data.
+#' @param lower CentWaveParam for lower bound of search.
+#' @param upper CentWaveParam for upper bound of search.
+#' @param beta_cor_threshold Number specifying beta_cor value at which peak scores 0.
+#' @param budget Number of batches to run.
+#' @param batch_size How many parameter sets to recommend per batch.
+#' @param seed Number for the random seed to reproduce the random part of search.
 #' @param switch_after Number of batches that use random recommendations before
-#' switching to the BoTorch recommender
-#' @return Campaign object
+#' switching to the BoTorch recommender.
+#' @return Campaign object.
 #' @export
 #'
 runCampaign <- function(
@@ -102,20 +102,42 @@ runCampaign <- function(
 
 runIteration <- function(campaign, data, batch_size, beta_cor_threshold) {
   recs <- campaign$recommend(batch_size = batch_size)
+  # Discrete numerical parameters perform worse with BayBE so round cont
   recs[, 'prefilter_scans'] <- round(recs[, 'prefilter_scans'])
   print('Running recs:')
   print(recs)
-  results <- furrr::future_map(
-    seq_len(nrow(recs)),
-    ~ {
-      evaluateSettings(
-        data,
-        settings = recs[.x, ],
-        beta_cor_threshold = beta_cor_threshold
-      )
-    }, .options = furrr::furrr_options(seed = TRUE)
-  ) |> dplyr::bind_rows()
-  print('Results:')
-  print(results)
-  campaign$add_measurements(results)
+  tasks <- expand.grid(rec = seq_len(nrow(recs)), sample = seq_along(data))
+  bcs <- furrr::future_map2(
+    tasks$rec,
+    tasks$sample,
+    ~ calcBetas(data = data[.y], settings = recs[.x, ]),
+    .options = furrr::furrr_options(seed = TRUE, scheduling = Inf)
+  )
+  scores <- split(bcs, tasks$rec) |>
+    purrr::map(~ scorePeaks(unlist(.x), beta_cor_threshold)) |>
+    dplyr::bind_rows()
+  campaign$add_measurements(dplyr::bind_cols(recs, scores))
 }
+
+# have to rewrite this shit because it all needs to be abstracted to parallelize
+#runIteration <- function(campaign, data, batch_size, beta_cor_threshold) {
+#  recs <- campaign$recommend(batch_size = batch_size)
+#  recs[, 'prefilter_scans'] <- round(recs[, 'prefilter_scans'])
+#  print('Running recs:')
+#  print(recs)
+#  tasks <- expand.grid(rec = seq_len(nrow(recs)), sample = seq_along(data))
+#  results <- furrr::future_map(
+#    seq_len(nrow(recs)),
+#    ~ {
+#      evaluateSettings(
+#        data,
+#        settings = recs[.x, ],
+#        beta_cor_threshold = beta_cor_threshold
+#      )
+#    }, .options = furrr::furrr_options(seed = TRUE)
+#  ) |> dplyr::bind_rows()
+#  print('Results:')
+#  print(results)
+#  campaign$add_measurements(results)
+#}
+#
