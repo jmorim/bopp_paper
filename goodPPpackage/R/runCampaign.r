@@ -73,7 +73,14 @@ runCampaign <- function(
   )
 
   params <- campaign$searchspace$continuous$parameter_names |> unlist()
-  tictoc::tic()
+  best <- 0
+  cli::cli_progress_bar(
+    total = budget,
+    format = paste(
+      '{cli::pb_bar} {cli::pb_current}/{cli::pb_total} batches',
+      '| best PPS {round(best, 1)} | {cli::pb_elapsed} | ETA {cli::pb_eta}'
+    )
+  )
   for (i in seq_len(budget)) {
     runIteration(
       campaign = campaign,
@@ -95,8 +102,10 @@ runCampaign <- function(
         plotProgress(campaign, params = params, out.dir = out_dir)
       }
     }
+    best <- max(campaign$measurements$PPS)
+    cli::cli_progress_update()
   }
-  tictoc::toc()
+  cli::cli_progress_done()
   return(campaign)
 }
 
