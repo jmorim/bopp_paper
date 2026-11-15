@@ -3139,7 +3139,7 @@ test.campaign <- runCampaign(
 Random switchover tests
 ```{r, eval = FALSE}
 library(goodPPpackage)
-pos.data <- Sys.glob('_mzML/POS*QC*.mzML') |>
+pos.data <- Sys.glob('data/_mzML/POS*QC*.mzML') |>
   MsExperiment::readMsExperiment() |>
   xcms::filterRt(c(25, 480))
 runs <- tidyr::expand_grid(seed = 17:19, switch_after = c(2L, 4L, 8L, 16L, 32L))
