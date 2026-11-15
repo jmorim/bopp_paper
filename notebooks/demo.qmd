@@ -3137,7 +3137,7 @@ test.campaign <- runCampaign(
 )
 ```
 Random switchover tests
-```{r}
+```{r, eval = FALSE}
 library(goodPPpackage)
 pos.data <- Sys.glob('_mzML/POS*QC*.mzML') |>
   MsExperiment::readMsExperiment() |>
@@ -3153,14 +3153,80 @@ furrr::future_walk2(
       budget = 200L,
       seed = .x,
       switch_after = .y,
-#      out_dir = sprintf('campaigns/switch_afters/after_%d/seed_%d', .y, .x),
-      out_dir = sprintf('campaigns/switch_afters/test'),
+      out_dir = sprintf('campaigns/switch_afters/after_%d/seed_%d', .y, .x),
+#      out_dir = sprintf('campaigns/switch_afters/test'),
       overwrite=TRUE
     )
   }
 )
 future::plan(future::sequential)
 ```
+Experiment crashes after a while so do each switch_after sequentially
+```{r}
+library(goodPPpackage)
+pos.data <- Sys.glob('_mzML/POS*QC*.mzML') |>
+  MsExperiment::readMsExperiment() |>
+  xcms::filterRt(c(25, 480))
+
+future::plan(future::multisession, workers = 8)
+switch.2.campaign <- runCampaign(
+  pos.data,
+  budget = 200L,
+  seed = 17L,
+  switch_after = 2L,
+  out_dir = sprintf('campaigns/switch_afters/after_2/seed_17_1')
+)
+```
+This one finished
+
+```{r}
+library(goodPPpackage)
+pos.data <- Sys.glob('_mzML/POS*QC*.mzML') |>
+  MsExperiment::readMsExperiment() |>
+  xcms::filterRt(c(25, 480))
+
+future::plan(future::multisession, workers = 8)
+switch.4.campaign <- runCampaign(
+  pos.data,
+  budget = 200L,
+  seed = 17L,
+  switch_after = 4L,
+  out_dir = sprintf('campaigns/switch_afters/after_4/seed_17_1')
+)
+```
+This one finished
+
+```{r}
+library(goodPPpackage)
+pos.data <- Sys.glob('_mzML/POS*QC*.mzML') |>
+  MsExperiment::readMsExperiment() |>
+  xcms::filterRt(c(25, 480))
+
+switch.8.campaign <- runCampaign(
+  pos.data,
+  budget = 200L,
+  seed = 17L,
+  switch_after = 8L,
+  out_dir = sprintf('campaigns/switch_afters/after_8/seed_17_1')
+)
+```
+This one finished
+
+```{r}
+library(goodPPpackage)
+pos.data <- Sys.glob('_mzML/POS*QC*.mzML') |>
+  MsExperiment::readMsExperiment() |>
+  xcms::filterRt(c(25, 480))
+
+switch.16.campaign <- runCampaign(
+  pos.data,
+  budget = 200L,
+  seed = 17L,
+  switch_after = 16L,
+  out_dir = sprintf('campaigns/switch_afters/after_16/seed_17_1')
+)
+```
+
 on linux
 ```{r}
 library(goodPPpackage)
