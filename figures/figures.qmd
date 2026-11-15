@@ -18,6 +18,7 @@ library(stringr)
 library(dplyr)
 library(MsExperiment)
 library(MsBackendMetaboLights)
+library(MetaboCoreUtils)
 library(tictoc)
 library(purrr)
 library(furrr)
@@ -45,6 +46,22 @@ Campaign = import('baybe.campaign')
 library(goodPPpackage)
 
 antilog = function(x, base = 10) base^x
+getMzr = function(compound.name, ppm = 10, adduct = '[M+H]+') {
+  webchem::get_cid(compound.name) |>
+  dplyr::pull(cid) |>
+  webchem::pc_prop('MonoisotopicMass') |>
+  dplyr::pull(MonoisotopicMass) |>
+  as.numeric() |>
+  MetaboCoreUtils::mass2mz(adduct = adduct) |> purrr::pluck(1) |>
+  LCMStools::calcPPM(ppm)
+}
+webchem::get_cid('caffeine') |> dplyr::pull(cid) |>
+  webchem::pc_prop('MonoisotopicMass') |>
+  dplyr::pull(MonoisotopicMass) |>
+  as.numeric() |>
+  MetaboCoreUtils::mass2mz(adduct = '[M+H]+') |>
+  purrr::pluck(1) |>
+  LCMStools::calcPPM(10)
 # Globals
 beta_cor.threshold = 0.85
 
@@ -58,6 +75,11 @@ theme.paper = theme_classic(base_size = 9, base_family = 'IPAGothic') +
     legend.title = element_text(size = rel(0.85))
     )
 theme_set(theme.paper)
+
+options(
+  ggplot2.discrete.color = function() scale_color_discrete_qualitative(palette = 'Dark 3'),
+  ggplot2.discrete.fill = function() scale_fill_discrete_qualitative(palette = 'Dark 3')
+)
 ```
 Figure 0: Flowchart
 Reference from file
@@ -83,28 +105,31 @@ fig.pps <- ggplot() +
   scale_x_continuous(
     transform = nines.trans,
     limits = c(0.5, 0.9999),
-    breaks = c(0.5, 0.85, 0.9, 0.99, 0.999, 0.9999),
+    breaks = c(0.5, 0.85, 0.99, 0.999, 0.9999),
     labels = as.character
   ) +
   labs(
     x = 'beta_cor',
-    y = 'Individual peak score'
+    y = 'Peak score'
   ) +
   annotate(
     'text',
     x = c(0.85, 0.999),
     y = c(0.5, 2),
-    label = c('beta_cor\nthreshold', 'cap'),
-    hjust = c(1.15, -0.85),
+    angle = 90,
+    label = c('beta_cor threshold', 'cap'),
+    vjust = c(-0.4, 1.4),
+    hjust = c(0.2, 1),
     size = 9,
     size.unit = 'pt'
   )
+fig.pps
 ggsave(
   'figures/pps/bcor.pdf',
   plot = fig.pps,
   device = cairo_pdf,
-  width = 7,
-  height = 3.5
+  width = 3,
+  height = 2 
 )
 ```
 
@@ -541,7 +566,111 @@ ake the target wording consistent. It’s “99% optimum” on the left and “9
 # Figure 5
 //Figure 5: Seconds to scales conversion issues with centWave
 Figure 5: PPS across peakwidth
-refactor with seed campaign data
+## Scan spacing deviations
+```{r}
+files <- dir(path = "_mzML", pattern = "QC\\d+\\.mzML$", full.names = TRUE)
+
+eicTable <- function(mchrom) {
+  map_dfr(seq_len(ncol(mchrom)), ~ tibble(
+    file = basename(pData(mchrom)$spectraOrigin[.]),
+    rt = rtime(mchrom[1, .]),
+    intensity = intensity(mchrom[1, .])
+  ))
+}
+
+#neg.data <- readMsExperiment(files[str_detect(files, "NEG")])
+#quinate.mzr = getMzr('quinic acid', adduct = '[M-H]-')
+#quinate.rtr = c(100, 190)
+#quinate.chrom = chromatogram(neg.data, mz = quinate.mzr, rt = quinate.rtr)
+#quinate.eic.table = eicTable(quinate.chrom)
+#quinate.eic = ggplot(quinate.eic.table, aes(rt, intensity, group = file)) +
+#  geom_line(alpha = 0.5)
+#
+#pos.data <- readMsExperiment(files[str_detect(files, "POS")])
+#caffeine.mzr <- getMzr("caffeine")
+#caffeine.rtr = c(200, 235)
+#caffeine.chrom <- chromatogram(pos.data, mz = caffeine.mzr, rt = c(200, 235))
+#caffeine.eic.table <- eicTable(caffeine.chrom)
+#caffeine.eic <- caffeine.eic.table |> ggplot(aes(x = rt, y = intensity, group = file)) +
+#  geom_line(alpha = 0.5, color = 'firebrick') +
+
+qc.spectra <- Spectra(files) |>
+  filterMsLevel(1L) |>
+  filterRt(c(25, 480))
+spacing.table <- tibble(
+  file = basename(dataOrigin(qc.spectra)),
+  rt = rtime(qc.spectra),
+  int = ionCount(qc.spectra)
+) |>
+  group_by(file) |>
+  arrange(rt) |>
+  mutate(
+    scan = row_number(),
+    spacing = lead(rt) - rt,
+    mode = str_extract(file, "POS|NEG")
+  ) |>
+  ungroup()
+
+fig.5.spacing <- ggplot(
+  spacing.table |> filter(!is.na(spacing)), 
+  aes(rt, spacing, color = mode, group = file)) +
+#  geom_rect(
+#    data = tibble(
+#      mode = c('NEG', 'POS'),
+#      xmin = c(quinate.rtr[1], caffeine.rtr[1]),
+#      xmax = c(quinate.rtr[2], caffeine.rtr[2])
+#    ),
+#    aes(xmin = xmin, xmax = xmax, ymin = -Inf, ymax = Inf),
+#    inherit.aes = FALSE, fill = 'steelblue', alpha = 0.15
+#  ) +
+  geom_line(linewidth = 0.3, alpha = 0.5) +
+  geom_hline(
+    data = ~ summarise(.x, avg = mean(spacing), .by = c(mode, file)),
+    aes(yintercept = avg, color = mode),
+    linetype = '22', linewidth = 0.3, alpha = 0.2
+  ) +
+  coord_cartesian(xlim = c(25, 480), ylim = c(0.1, 0.6)) +
+  labs(x = "rt (s)", y = "MS1 scan spacing (s)") +
+  facet_wrap(~mode, ncol = 2) +
+  scale_color_manual(
+    values = c(POS = "firebrick", NEG = "gray10"),
+    labels = c(POS = "positive", NEG = "negative"),
+    guide = 'none'
+  ) +
+  facet_grid(mode ~ str_extract(file, 'QC\\d+'), labeller = labeller(mode = c(NEG = 'negative', POS = 'positive'))) +
+  theme(
+    legend.position = "bottom"
+  )
+#plotly::ggplotly(fig.5.spacing)
+
+#fig.5.spacing / 
+#(quinate.eic + 
+#  geom_line(
+#    data = spacing.table |> filter(between(rt, quinate.rtr[1], quinate.rtr[2])), aes(
+#  x = rt, y = spacing)) | 
+#  caffeine.eic)
+
+
+#qc.spectra[grepl('NEG', dataOrigin(qc.spectra))] |>
+#  filterRt(c(160, 170)) |>
+#  spectraData(c('rtime', 'basePeakMZ', 'basePeakIntensity'))
+#neg.data |> chromatogram(rt = c(100,200)) |> plot()
+
+
+# checking how many precursors selected along rt
+cycles <- Spectra(files) |>
+  spectraData(c('msLevel', 'rtime', 'dataOrigin')) |>
+  as_tibble() |>
+  arrange(dataOrigin, rtime) |>
+  group_by(dataOrigin) |>
+  mutate(cycle = cumsum(msLevel == 1L)) |>
+  group_by(dataOrigin, cycle) |>
+  summarise(rt = rtime[1], n.ms2 = sum(msLevel == 2L), .groups = 'drop')
+cycles |> tail()
+cycles |> ggplot(aes(x = rt, y = n.ms2)) +
+  geom_point()
+
+```
 ## Staircase/scales/peakwidth
 ```{r}
 peakwidthToScale <- function(peakwidth, spacing) {
@@ -596,7 +725,7 @@ best_pws_spacing
 # colors for each ion mode
 mode.colors <- scale_color_manual(
   values = c(POS = 'firebrick', NEG = 'gray10'),
-  labels = ~ sprintf('%s, spacing %.3f\u2013%.3f s',
+  labels = ~ sprintf('%s, mean spacing %.3f\u2013%.3f s',
     c(POS = 'positive', NEG = 'negative')[.],
     tapply(steps$spacing, steps$mode, min)[.],
     tapply(steps$spacing, steps$mode, max)[.])
@@ -611,12 +740,12 @@ fig.5.steps <- ggplot(data = steps, aes(x=seconds, y = scale, color = mode,
     linewidth = 0.5,
     alpha = 0.4
   ) +
-  geom_step(direction = 'hv', linewidth = 0.8, alpha = 0.7) +
+  geom_step(direction = 'hv', linewidth = 0.3, alpha = 0.7) +
   geom_point(
     data = best_pws_spacing,
     aes(x = seconds, y = scale, color = mode, shape = seed),
     inherit.aes = FALSE,
-    size = 4
+    size = 2
   ) +
   scale_fill_manual(
     values = c(POS = 'firebrick', NEG = 'gray10'),
@@ -723,14 +852,14 @@ fig.5.sweep = ggplot(
 ) +
   geom_step(
     direction = "mid",
-    linewidth = 1.1
+    linewidth = 0.8
   ) +
   mode.colors +
   #scale_color_manual(values = c(POS = "firebrick", NEG = "gray10"), guide = 'none') +
   scale_linetype_manual(
     values = c(min_peakwidth = "solid", max_peakwidth = "22"),
-    labels = c(min_peakwidth = 'lower bound varied',
-      max_peakwidth = 'upper bound varied')
+    labels = c(min_peakwidth = 'min_peakwidth sweep',
+      max_peakwidth = 'max_peakwidth sweep')
   ) +
   coord_cartesian(xlim = c(2.5, 8), ylim = c(0, 1400), expand = FALSE) +
   labs(x = "peakwidth bound (s)", color = NULL, linetype = NULL) +
@@ -739,21 +868,24 @@ fig.5.sweep = ggplot(
     legend.position = "bottom",
     legend.position.inside = c(0.8, 0.5)
   )
+fig.5.sweep
 ```
 ### Patchwork figures together
 ```{r}
-fig.5 = fig.5.steps / fig.5.sweep +
+fig.5 = fig.5.spacing / fig.5.steps / fig.5.sweep +
   plot_annotation(tag_levels = 'a')
 fig.5
 
 ggsave(
-  'figures/5/fig5_4_0_0.pdf',
+  'figures/5/fig5_5_0_1.pdf',
   plot = fig.5,
   width = 5.167,
   height = 6.5,
   device = cairo_pdf
 )
 ```
+
+old
 ```{r}
 # PPS by peakwidth at one fixed bound, showing stepwise results
 pos.qc.files <- files[str_detect(files, 'POS')]
@@ -1040,7 +1172,7 @@ fig.5.b <- ggplot(
     values = c(POS = 'firebrick', NEG = 'gray10'),
     labels = ~ sprintf(
 #      '%s (mean MS1 spacing %.4f\u2013%.4f s)',
-      '%s, spacing %.3f\u2013%.3f s',
+      '%s, mean scan spacing %.3f\u2013%.3f s',
       c(POS = 'positive', NEG = 'negative')[.],
       tapply(spacing, sub(' .*', '', names(spacing)), min)[.],
       tapply(spacing, sub(' .*', '', names(spacing)), max)[.]

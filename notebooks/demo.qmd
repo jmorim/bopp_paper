@@ -3139,8 +3139,11 @@ test.campaign <- runCampaign(
 Random switchover tests
 ```{r}
 library(goodPPpackage)
+pos.data <- Sys.glob('_mzML/POS*QC*.mzML') |>
+  MsExperiment::readMsExperiment() |>
+  xcms::filterRt(c(25, 480))
 runs <- tidyr::expand_grid(seed = 17:19, switch_after = c(2L, 4L, 8L, 16L, 32L))
-future::plan(future::multisession, workers = 16)
+future::plan(future::multisession, workers = 8)
 furrr::future_walk2(
   runs$seed,
   runs$switch_after,
@@ -3150,10 +3153,13 @@ furrr::future_walk2(
       budget = 200L,
       seed = .x,
       switch_after = .y,
-      out_dir = sprintf('campaigns/switch_afters/after_%d/seed_%d', .y, .x)
+#      out_dir = sprintf('campaigns/switch_afters/after_%d/seed_%d', .y, .x),
+      out_dir = sprintf('campaigns/switch_afters/test'),
+      overwrite=TRUE
     )
   }
 )
+future::plan(future::sequential)
 ```
 on linux
 ```{r}
