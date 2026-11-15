@@ -3143,8 +3143,8 @@ pos.data <- Sys.glob('data/_mzML/POS*QC*.mzML') |>
   MsExperiment::readMsExperiment() |>
   xcms::filterRt(c(25, 480))
 runs <- tidyr::expand_grid(seed = 17:19, switch_after = c(2L, 4L, 8L, 16L, 32L))
-future::plan(future::multisession, workers = 16)
-purrr::walk2(
+future::plan(future::multisession, workers = 8)
+furrr::future_walk2(
   runs$seed,
   runs$switch_after,
   ~ {
@@ -3153,10 +3153,13 @@ purrr::walk2(
       budget = 200L,
       seed = .x,
       switch_after = .y,
-      out_dir = sprintf('campaigns/switch_afters/after_%d/seed_%d', .y, .x)
+#      out_dir = sprintf('campaigns/switch_afters/after_%d/seed_%d', .y, .x),
+      out_dir = sprintf('campaigns/switch_afters/test'),
+      overwrite=TRUE
     )
   }
 )
+future::plan(future::sequential)
 ```
 on linux
 ```{r}
@@ -3164,12 +3167,12 @@ library(goodPPpackage)
 pos.data <- Sys.glob('_mzML/POS*QC*.mzML') |>
   MsExperiment::readMsExperiment() |>
   xcms::filterRt(c(25, 480))
-plan(multisession, workers = 4)
+plan(multisession, workers = 14)
 test.campaign <- runCampaign(
   data = pos.data,
   seed = 17L,
-  budget = 100,
-  out_dir = 'campaigns/refactor_test_linux/parallel',
+  budget = 2,
+  out_dir = 'campaigns/refactor_test_linux/parallel_14',
   overwrite = TRUE
 )
 ```
@@ -3177,3 +3180,7 @@ rough notes
 100 evals with plan workers 4 was 6151 sec
 - changed SerialParam/BPPARAM to bpparam() in functions_xcms.r
 now 6160 sec.
+Batches of 2 after parallel refactor on 11/12/2026
+- first one, did not print PPS results. took 89 sec
+- fixed, reran, took 89 sec
+Change to workers = 16
