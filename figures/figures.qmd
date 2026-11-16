@@ -212,7 +212,8 @@ eic_panels <- purrr::map_dfr(seq_len(nrow(ex_chroms)), ~ tibble(
 
 eic_panels
 
-fig.pps.eic <- fig.pps / eic_panels
+fig.pps.eic <- fig.pps / eic_panels +
+  plot_annotation(tag_levels = "a")
 fig.pps.eic
 
 ggsave(
