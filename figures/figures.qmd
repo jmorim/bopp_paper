@@ -14,6 +14,7 @@ use_condaenv(
 source('R/functions_xcms.r')
 source('R/functions_baybe.r')
 library(xcms)
+library(Spectra)
 library(stringr)
 library(dplyr)
 library(MsExperiment)
@@ -83,6 +84,7 @@ options(
 ```
 Figure 0: Flowchart
 Reference from file
+Requires mermaid diagram with npm or bun
 ```{mermaid}
   %%| file: figures/flow/flow.mmd
 ```
@@ -670,7 +672,7 @@ ake the target wording consistent. It’s “99% optimum” on the left and “9
 Figure 5: PPS across peakwidth
 ## Scan spacing deviations
 ```{r}
-files <- dir(path = "_mzML", pattern = "QC\\d+\\.mzML$", full.names = TRUE)
+files <- dir(path = "data/_mzML", pattern = "QC\\d+\\.mzML$", full.names = TRUE)
 
 eicTable <- function(mchrom) {
   map_dfr(seq_len(ncol(mchrom)), ~ tibble(
@@ -780,7 +782,7 @@ peakwidthToScale <- function(peakwidth, spacing) {
 }
 campaigns |> head()
 # Peakwidth -> scales discretization figure
-files <- dir(path = '_mzML', pattern = 'QC\\d+\\.mzML$', full.names = TRUE)
+files <- dir(path = 'data/_mzML', pattern = 'QC\\d+\\.mzML$', full.names = TRUE)
 spacing <- map_dbl(
   files,
   ~ {
@@ -903,7 +905,7 @@ sweep.settings <- bind_rows(
 
 data.by.mode <- map(
   c(POS = "POS", NEG = "NEG"),
-  ~ readMsExperiment(Sys.glob(sprintf("_mzML/%s_*QC*.mzML", .x))) |>
+  ~ readMsExperiment(Sys.glob(sprintf("data/_mzML/%s_*QC*.mzML", .x))) |>
     filterRt(c(25, 480))
 )
 
