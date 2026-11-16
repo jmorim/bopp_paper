@@ -3176,6 +3176,7 @@ switch.2.campaign <- runCampaign(
   switch_after = 2L,
   out_dir = sprintf('campaigns/switch_afters/after_2/seed_17_1')
 )
+future::plan(future::sequential)
 ```
 This one finished
 
@@ -3193,6 +3194,7 @@ switch.4.campaign <- runCampaign(
   switch_after = 4L,
   out_dir = sprintf('campaigns/switch_afters/after_4/seed_17_1')
 )
+future::plan(future::sequential)
 ```
 This one finished
 
@@ -3209,6 +3211,7 @@ switch.8.campaign <- runCampaign(
   switch_after = 8L,
   out_dir = sprintf('campaigns/switch_afters/after_8/seed_17_1')
 )
+future::plan(future::sequential)
 ```
 This one finished
 
@@ -3224,6 +3227,22 @@ switch.16.campaign <- runCampaign(
   seed = 17L,
   switch_after = 16L,
   out_dir = sprintf('campaigns/switch_afters/after_16/seed_17_1')
+)
+```
+This one finished
+
+```{r}
+library(goodPPpackage)
+pos.data <- Sys.glob('_mzML/POS*QC*.mzML') |>
+  MsExperiment::readMsExperiment() |>
+  xcms::filterRt(c(25, 480))
+
+switch.16.campaign <- runCampaign(
+  pos.data,
+  budget = 200L,
+  seed = 17L,
+  switch_after = 32L,
+  out_dir = sprintf('campaigns/switch_afters/after_32/seed_17_1')
 )
 ```
 
