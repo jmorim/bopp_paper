@@ -109,8 +109,8 @@ fig.pps <- ggplot() +
     labels = as.character
   ) +
   labs(
-    x = 'beta_cor',
-    y = 'Peak score'
+    x = expression('beta_cor, ' * r[i]),
+    y = expression('Peak score, ' * s[i])
   ) +
   annotate(
     'text',
@@ -124,13 +124,115 @@ fig.pps <- ggplot() +
     size.unit = 'pt'
   )
 fig.pps
+```
+Figure 1.51 peak examples at different beta_cor
+```{r}
+library(goodPPpackage)
+library(xcms)
+library(dplyr)
+library(ggplot2)
+library(patchwork)
+
+eicTable <- function(mchrom) {
+  map_dfr(seq_len(ncol(mchrom)), ~ tibble(
+    file = basename(pData(mchrom)$spectraOrigin[.]),
+    rt = rtime(mchrom[1, .]),
+    intensity = intensity(mchrom[1, .])
+  ))
+}
+
+pos.data <- Sys.glob('_mzML/POS*QC*.mzML') |>
+  MsExperiment::readMsExperiment() |>
+  xcms::filterRt(c(25, 480))
+positive.campaign <-
+loadCampaign('campaigns/seeds_for_paper/pp_campaign_results_POS_seed17_20261107_1559.json')
+best_settings <- positive.campaign$measurements |> dplyr::slice_max(PPS, n=1)
+best_settings
+
+pos.peaks <- xcms::findChromPeaks(
+  pos.data,
+  xcms::CentWaveParam(
+    ppm = best_settings$ppm.find,
+    peakwidth = c(best_settings$min_peakwidth, best_settings$max_peakwidth),
+    prefilter = c(best_settings$prefilter_scans, antilog(best_settings$log_prefilter_intensity)),
+    noise = antilog(best_settings$log_noise),
+    snthresh = 0,
+    mzdiff = 0.001
+  )
+)
+beta_cors <- chromPeakSummary(pos.peaks, BetaDistributionParam())
+beta_cors |> head()
+
+#beta_targets = c(0.5, 0.7, 0.85, 0.9, 0.99, 0.999)
+#ex_peaks = purrr::map_dfr(beta_targets, ~ {
+#  beta_cors |> bind_cols(peak = rownames(beta_cors)) |>
+#  slice_min(abs(beta_cor - .), n = 1, with_ties = FALSE)
+#  }
+#  )
+# Take random sample around targets
+set.seed(17)
+ex_peaks = beta_cors |>
+  as_tibble(rownames = 'peak') |>
+  filter(!is.na(beta_cor)) |>
+  mutate(bin = cut(beta_cor,
+    breaks = c(-Inf, 0.85, 0.95, 0.99, Inf),
+    right = FALSE)) |>
+  group_by(bin) |>
+  slice_sample(n = 3) |>
+  ungroup()
+ex_peaks
+chromPeaks(pos.peaks)[ex_peaks$peak,]
+ex_chroms = chromPeakChromatograms(pos.peaks, peaks = ex_peaks$peak, expandRt = 5)
+ex_chroms
+plot(ex_chroms)
+
+scoreBeta <- function(beta_cor, threshold = 0.85, cap = 3) {
+  nines <- function(r) pmin(-log10(1 - pmax(r, 0)), cap)
+  pmax(nines(beta_cor) - nines(threshold), 0)
+}
+eic_panels <- purrr::map_dfr(seq_len(nrow(ex_chroms)), ~ tibble(
+  peak = ex_peaks$peak[.],
+  beta_cor = ex_peaks$beta_cor[.],
+  rt = rtime(ex_chroms[., 1]),
+  intensity = intensity(ex_chroms[., 1]) /
+    max(intensity(ex_chroms[., 1]), na.rm = TRUE)
+)) |>
+  mutate(label = sprintf("atop(r[i] == '%.3f', s[i] == '%.2f')",
+    beta_cor, scoreBeta(beta_cor)),
+    label = forcats::fct_reorder(label, beta_cor)) |>
+  ggplot(aes(rt, intensity)) +
+  geom_line() +
+  geom_point(size = 0.6) +
+  facet_wrap(~ label, scales = 'free_x', nrow = 2,
+    labeller = label_parsed) +
+  scale_x_continuous(n.breaks = 4) +
+  labs(x = 'retention time (s)', y = 'relative intensity')
+
+eic_panels
+
+fig.pps.eic <- fig.pps / eic_panels
+fig.pps.eic
+
 ggsave(
   'figures/pps/bcor.pdf',
-  plot = fig.pps,
+  plot = fig.pps.eic,
   device = cairo_pdf,
-  width = 3,
-  height = 2 
+  width = 5.167,
+  height = 6.889
 )
+```
+
+Looking at beta_cor vs peakwidth
+```{r}
+all_peaks = chromPeaks(pos.peaks) |>
+  as_tibble(rownames = 'peak') |>
+  left_join(
+    beta_cors |> as_tibble(rownames = 'peak'), by = 'peak'
+    ) |>
+  mutate(width = rtmax - rtmin)
+all_peaks
+ggplot(all_peaks, aes(width, beta_cor)) + geom_bin2d(binwidth = c(0.5, 0.02)) +
+  scale_fill_viridis_c(trans = 'log10')
 ```
 
 Figure 2: Shape score against manual labels ?
