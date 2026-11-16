@@ -1,6 +1,8 @@
 # TODO
 
 ## Results
+[ ] - Move Linux workstation _mzML folder under data so it's the same as
+windows
 ### Peak picking
 [ ] - Regenerate figure for peak picking to centwave scales
 
