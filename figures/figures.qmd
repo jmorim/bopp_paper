@@ -807,7 +807,7 @@ data.by.mode <- map(
     filterRt(c(25, 480))
 )
 
-sweep.file <- "figures/5/peakwidth_sweeps.csv"
+sweep.file <- "figures/5/peakwidth_sweeps_linux.csv"
 if (!file.exists(sweep.file)) {
   plan(multicore, workers = 12)
   sweep.results <- future_map(seq_len(nrow(sweep.settings)), ~ {
@@ -879,7 +879,7 @@ fig.5 = fig.5.spacing / fig.5.steps / fig.5.sweep +
 fig.5
 
 ggsave(
-  'figures/5/fig5_5_0_1.pdf',
+  'figures/5/plot.pdf',
   plot = fig.5,
   width = 5.167,
   height = 6.5,
