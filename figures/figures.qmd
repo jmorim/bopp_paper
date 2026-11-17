@@ -93,6 +93,10 @@ Figure 1: Failed scores and how each was gamed
 
 Figure 1.5 (PPS): peak points from beta_cor
 ```{r}
+scoreBeta <- function(beta_cor, threshold = 0.85, cap = 3) {
+  nines <- function(r) pmin(-log10(1 - pmax(r, 0)), cap)
+  pmax(nines(beta_cor) - nines(threshold), 0)
+}
 nines.trans <- scales::new_transform(
   'nines',
   transform = function(x) -log10(1 - x),
@@ -143,7 +147,7 @@ eicTable <- function(mchrom) {
   ))
 }
 
-pos.data <- Sys.glob('_mzML/POS*QC*.mzML') |>
+pos.data <- Sys.glob('data/_mzML/POS*QC*.mzML') |>
   MsExperiment::readMsExperiment() |>
   xcms::filterRt(c(25, 480))
 positive.campaign <-
@@ -188,10 +192,6 @@ ex_chroms = chromPeakChromatograms(pos.peaks, peaks = ex_peaks$peak, expandRt = 
 ex_chroms
 plot(ex_chroms)
 
-scoreBeta <- function(beta_cor, threshold = 0.85, cap = 3) {
-  nines <- function(r) pmin(-log10(1 - pmax(r, 0)), cap)
-  pmax(nines(beta_cor) - nines(threshold), 0)
-}
 eic_panels <- purrr::map_dfr(seq_len(nrow(ex_chroms)), ~ tibble(
   peak = ex_peaks$peak[.],
   beta_cor = ex_peaks$beta_cor[.],
