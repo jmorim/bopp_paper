@@ -3228,6 +3228,7 @@ switch.16.campaign <- runCampaign(
   switch_after = 16L,
   out_dir = sprintf('campaigns/switch_afters/after_16/seed_17_1')
 )
+future::plan(future::sequential)
 ```
 This one finished
 
@@ -3237,13 +3238,65 @@ pos.data <- Sys.glob('_mzML/POS*QC*.mzML') |>
   MsExperiment::readMsExperiment() |>
   xcms::filterRt(c(25, 480))
 
-switch.16.campaign <- runCampaign(
+future::plan(future::multisession, workers = 8)
+switch.32.campaign <- runCampaign(
   pos.data,
   budget = 200L,
   seed = 17L,
   switch_after = 32L,
   out_dir = sprintf('campaigns/switch_afters/after_32/seed_17_1')
 )
+future::plan(future::sequential)
+rm(switch.32.campaign)
+```
+This one finished
+```{r}
+pos.data <- Sys.glob('_mzML/POS*QC*.mzML') |>
+  MsExperiment::readMsExperiment() |>
+  xcms::filterRt(c(25, 480))
+
+future::plan(future::multisession, workers = 8)
+switch.64.campaign <- runCampaign(
+  pos.data,
+  budget = 200L,
+  seed = 17L,
+  switch_after = 64L,
+  out_dir = sprintf('campaigns/switch_afters/after_64/seed_17_1')
+)
+future::plan(future::sequential)
+rm(switch.64.campaign)
+```
+This one finished
+```{r}
+library(goodPPpackage)
+pos.data <- Sys.glob('_mzML/POS*QC*.mzML') |>
+  MsExperiment::readMsExperiment() |>
+  xcms::filterRt(c(25, 480))
+
+runs <- tidyr::expand_grid(seed = 18:19, 
+  switch_after = c(
+    #2L, 
+    #4L, 
+    #8L, 
+    #16L, 
+    32L))
+future::plan(future::multisession, workers = 4)
+purrr::walk2(
+  runs$seed,
+  runs$switch_after,
+  ~ {
+    runCampaign(
+      pos.data,
+      budget = 200L,
+      seed = .x,
+      switch_after = .y,
+      out_dir = sprintf('campaigns/switch_afters/parallel/after_%d/seed_%d', .y, .x),
+#      out_dir = sprintf('campaigns/switch_afters/test'),
+      overwrite=TRUE
+    )
+  }
+)
+future::plan(future::sequential)
 ```
 
 on linux

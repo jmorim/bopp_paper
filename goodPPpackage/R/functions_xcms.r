@@ -12,6 +12,7 @@ mem.mb <- function() {
 }
 
 # Beta score based on regression coefficient to Gaussian profile
+#' @export
 scoreBeta <- function(beta_cor, threshold = 0.85, cap = 3) {
   nines <- function(r) pmin(-log10(1 - pmax(r, 0)), cap)
   pmax(nines(beta_cor) - nines(threshold), 0)
