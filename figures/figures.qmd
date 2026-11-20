@@ -93,6 +93,10 @@ Figure 1: Failed scores and how each was gamed
 
 Figure 1.5 (PPS): peak points from beta_cor
 ```{r}
+scoreBeta <- function(beta_cor, threshold = 0.85, cap = 3) {
+  nines <- function(r) pmin(-log10(1 - pmax(r, 0)), cap)
+  pmax(nines(beta_cor) - nines(threshold), 0)
+}
 nines.trans <- scales::new_transform(
   'nines',
   transform = function(x) -log10(1 - x),
@@ -143,7 +147,7 @@ eicTable <- function(mchrom) {
   ))
 }
 
-pos.data <- Sys.glob('_mzML/POS*QC*.mzML') |>
+pos.data <- Sys.glob('data/_mzML/POS*QC*.mzML') |>
   MsExperiment::readMsExperiment() |>
   xcms::filterRt(c(25, 480))
 positive.campaign <-
@@ -188,10 +192,6 @@ ex_chroms = chromPeakChromatograms(pos.peaks, peaks = ex_peaks$peak, expandRt = 
 ex_chroms
 plot(ex_chroms)
 
-scoreBeta <- function(beta_cor, threshold = 0.85, cap = 3) {
-  nines <- function(r) pmin(-log10(1 - pmax(r, 0)), cap)
-  pmax(nines(beta_cor) - nines(threshold), 0)
-}
 eic_panels <- purrr::map_dfr(seq_len(nrow(ex_chroms)), ~ tibble(
   peak = ex_peaks$peak[.],
   beta_cor = ex_peaks$beta_cor[.],
@@ -910,7 +910,7 @@ data.by.mode <- map(
     filterRt(c(25, 480))
 )
 
-sweep.file <- "figures/5/peakwidth_sweeps.csv"
+sweep.file <- "figures/5/peakwidth_sweeps_linux.csv"
 if (!file.exists(sweep.file)) {
   plan(multicore, workers = 12)
   sweep.results <- future_map(seq_len(nrow(sweep.settings)), ~ {
@@ -982,7 +982,7 @@ fig.5 = fig.5.spacing / fig.5.steps / fig.5.sweep +
 fig.5
 
 ggsave(
-  'figures/5/fig5_5_0_1.pdf',
+  'figures/5/plot.pdf',
   plot = fig.5,
   width = 5.167,
   height = 6.5,

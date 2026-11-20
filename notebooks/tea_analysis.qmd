@@ -15,7 +15,7 @@ library(LCMStools)
 library(ropls)
 
 hgd()
-
+dir.create('plots')
 #if(.Platform$OS == 'windows'){
 #  register(bpstart(SnowParam(4, progressbar=FALSE)))
 #} else if(.Platform$OS == 'unix'){
@@ -48,7 +48,7 @@ study.info.m <- study.info.m |>
   )
 
 # mzML files
-mzml.files <- dir("_mzML", pattern = "\\.mzML$", full.names = TRUE)
+mzml.files <- dir("data/_mzML", pattern = "\\.mzML$", full.names = TRUE)
 data <- readMsExperiment(mzml.files, sampleData = study.info.m)
 sampleData(data)
 
@@ -78,13 +78,13 @@ cwp = CentWaveParam(
 
 peaks = findChromPeaks(pos.data, cwp)
 peaks.beta = chromPeakSummary(peaks, BetaDistributionParam())
-ppsFromBeta(peaks.beta[,'beta_cor'])
+goodPPpackage::ppsFromBeta(peaks.beta[,'beta_cor'])
 ```
 ## Peak data checks
 ```{r}
 # Takes compound name and ppm threshold and looks up the monoisotopic mass
 # and calculates the mass range
-get.mzr = function(compound.name, ppm = 10) {
+getMzr = function(compound.name, ppm = 10) {
   get_cid(compound.name) |>
   pull(cid) |>
   pc_prop('MonoisotopicMass') |>
@@ -94,8 +94,8 @@ get.mzr = function(compound.name, ppm = 10) {
   calcPPM(ppm)
 }
 # Caffeine and pcpa mzrs
-caffeine.mzr = get.mzr('caffeine')
-pcpa.mzr = get.mzr('fenclonine')
+caffeine.mzr = getMzr('caffeine')
+pcpa.mzr = getMzr('fenclonine')
 
 examples = tibble(
   name = c('caffeine', 'pcpa'),
@@ -304,7 +304,7 @@ library(MsBackendMgf)
 ms2.data = peaks.filled |> filterMsLevel(2L)
 ms2.spectra = spectra(ms2.data)
 # Scale peaks so fragments add up to 1
-lengths(ms2.spectra)
+#lengths(ms2.spectra)
 ms2.spectra.s = ms2.spectra[lengths(ms2.spectra) > 1] |> scalePeaks()
 rm(ms2.spectra)
 ms2.spectra.s = setBackend(ms2.spectra.s, MsBackendMemory())
@@ -392,6 +392,7 @@ ms2.ref$polarity = case_when(
 ms2.ref$polarity |> unique()
 
 table(ms2.ref$polarity, useNA = 'ifany')
+dir.create('_rds')
 saveRDS(ms2.ref, '_rds/gnps_polarity.rds')
 ```
 Doing all of the features. Annotating only important features is faster but
@@ -550,8 +551,9 @@ matches.class.annotated |>
   )) |>
   filter(category=='Flavonoids') |>
   summarise(n = n(), up = sum(r > 0), down = sum(r < 0), median.r = median(r), .by = isglycoside)
-saveRDS(matches.class.annotated, '_rds/ms2_matches_results_small_annotated.rds')
-```
+saveRDS(matches.class.annotated,
+  '_rds/ms2_matches_results_small_annotated.rds')
+ ```
 
 Supplementary: Exploring known compounds
 ```{r}
