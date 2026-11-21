@@ -387,6 +387,8 @@ ggsave("figures/convergence/plot.pdf",
 Figure 3: BO convergence by start size with real campaigns on data
 Structure
 - load campaigns
+  - add switch_after = 1--4L
+  - add all random
 - dplyr by switch_after and seed in filename
   - need to figure out folder name parsing
 - plot one convergence plot
