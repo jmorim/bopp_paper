@@ -89,8 +89,6 @@ Requires mermaid diagram with npm or bun
   %%| file: figures/flow/flow.mmd
 ```
 
-Figure 1: Failed scores and how each was gamed
-
 Figure 1.5 (PPS): peak points from beta_cor
 ```{r}
 scoreBeta <- function(beta_cor, threshold = 0.85, cap = 3) {
@@ -387,8 +385,67 @@ ggsave("figures/convergence/plot.pdf",
 ```
 
 Figure 3: BO convergence by start size with real campaigns on data
+Structure
+- load campaigns
+- dplyr by switch_after and seed in filename
+  - need to figure out folder name parsing
+- plot one convergence plot
+- facet plot for median evals to convergence
 ```{r}
+rs_campaigns <- dir('campaigns/switch_afters/parallel/20261118', pattern =
+'.json$', recursive = TRUE, full.names = TRUE) |>
+  map_dfr(~ {
+    campaign <- loadCampaign(.)
+    measurements <- campaign$measurements
+    bind_cols(
+      random_recs = factor(as.integer(str_extract(., '(?<=after\\_)\\d+'))),
+      seed = factor(as.integer(str_extract(., '(?<=seed\\_)\\d+'))),
+      measurements
+    )
+  })
+rs_campaigns |> head()
 
+rs_campaigns_m <- rs_campaigns |>
+  group_by(seed, random_recs) |>
+  mutate(
+    evals = row_number(),
+    best = cummax(PPS)
+  ) |>
+  ungroup() |>
+  mutate(
+    pc = 100 * PPS / max(PPS),
+    pc.best = 100 * best / max(PPS),
+    converged = pc.best >= 99
+  )
+rs_campaigns_m |> summary()
+
+rs_campaigns_m |> head()
+fig.randoms <- ggplot(rs_campaigns_m, aes(x = evals, y = pc, color = seed, group = interaction(seed, random_recs))) +
+  geom_point(size = 0.8, alpha = 0.2) +
+  geom_line(aes(y = pc.best), linewidth = 1) +
+  geom_hline(
+    yintercept = 100,
+    linetype = 1,
+    color = "gray40"
+  ) +
+  geom_hline(
+    yintercept = 99,
+    linetype = 2,
+    color = "gray40"
+  ) +
+  coord_cartesian(ylim = c(85, 100.5)) +
+#  facet_wrap(
+#    ~ random_recs,
+#    labeller = as_labeller(c(POS = "Positive mode", NEG = "Negative mode"))
+#  ) +
+  labs(
+    x = "Evaluations (4 per batch)",
+    y = "PPS (% of best found)"
+  )
+#  theme(
+#    legend.position = "bottom"
+#  )
+fig.randoms
 ```
 
 Figure 4: BayBE converges to the optimum faster than random search
