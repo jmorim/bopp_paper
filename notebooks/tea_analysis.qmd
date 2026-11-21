@@ -13,6 +13,7 @@ library(webchem)
 library(httpgd)
 library(LCMStools)
 library(ropls)
+library(tidyr)
 
 hgd()
 dir.create('plots')
@@ -553,6 +554,12 @@ matches.class.annotated |>
   summarise(n = n(), up = sum(r > 0), down = sum(r < 0), median.r = median(r), .by = isglycoside)
 saveRDS(matches.class.annotated,
   '_rds/ms2_matches_results_small_annotated.rds')
+ ```
+Figures for tea results
+[ ] - Get OPLS data for ggplot
+[ ] - 
+ ```{r}
+
  ```
 
 Supplementary: Exploring known compounds
