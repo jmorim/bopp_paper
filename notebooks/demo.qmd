@@ -3298,7 +3298,57 @@ purrr::walk2(
 )
 future::plan(future::sequential)
 ```
+This one finished
 
+All random
+```{r}
+seeds = 17L:19L
+future::plan(future::multisession, workers = 4)
+purrr::walk(
+  seeds,
+  ~ {
+    runCampaign(
+      pos.data,
+      budget = 200L,
+      seed = .x,
+      switch_after = 800L,
+      out_dir = sprintf('campaigns/switch_afters/parallel/all_random/seed_%d', .x),
+#      out_dir = sprintf('campaigns/switch_afters/test'),
+      overwrite=TRUE
+    )
+  }
+)
+future::plan(future::sequential)
+```
+filling in gaps for other  switch afters
+```{r}
+runs <- tidyr::expand_grid(seed = 17L:19L, 
+  switch_after = c(
+    4L * 2L, 
+    4L * 4L, 
+    4L * 8L, 
+    4L * 16L, 
+    4L * 32L,
+    4L * 64L))
+
+future::plan(future::multisession, workers = 4)
+purrr::walk2(
+  runs$seed,
+  runs$switch_after,
+  ~ {
+    runCampaign(
+      pos.data,
+      budget = 200L,
+      seed = .x,
+      switch_after = .y,
+      out_dir = sprintf('campaigns/switch_afters/parallel/20261118/after_%d/seed_%d', .y, .x),
+#      out_dir = sprintf('campaigns/switch_afters/test'),
+      overwrite=TRUE
+    )
+  }
+)
+future::plan(future::sequential)
+```
 on linux
 ```{r}
 library(goodPPpackage)
