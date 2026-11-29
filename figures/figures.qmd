@@ -490,14 +490,14 @@ ggplot(aes(x = factor(random_recs), y = evals, color = seed,
   geom_point(
     aes(shape = factor(threshold), fill = fill_seed), 
     position = position_dodge(width=0.8), 
-    size = 4, stroke = 1) +
+    stroke = 1) +
   scale_shape_manual(values = c(21, 25, 22)) +
   scale_fill_discrete(na.value = NA) +
   scale_x_discrete(labels = ~ ifelse(
     .x == '800', 'all', as.integer(.x) / 4
   )) +
-  scale_y_continuous(breaks = c(seq(0, 800, 200), 850), 
-    labels = ~ ifelse(.x == 850, 'not reached in\n200 batches', .x / 4)
+  scale_y_continuous(breaks = c(seq(0, 800, 200)), 
+    labels = ~ .x / 4
   ) +
   guides(fill = 'none', color = 'none') +
 #  annotate('text', x = -Inf, y = 850, label = 'not reached in\n200 batches: ',
