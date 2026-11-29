@@ -4,15 +4,8 @@ format: html
 ---
 
 ```{r}
-Sys.setenv(PYTHONNOUSERSITE='1')
-library(reticulate)
-use_condaenv(
-  'baybe',
-  conda = Sys.which('conda'),
-  required = TRUE
-)
-source('R/functions_xcms.r')
-source('R/functions_baybe.r')
+#source('R/functions_xcms.r')
+#source('R/functions_baybe.r')
 library(xcms)
 library(Spectra)
 library(stringr)
@@ -34,15 +27,15 @@ library(patchwork)
 library(tidyr)
 library(httpgd)
 hgd()
-baybe = import('baybe')
-torch = import('torch')
-baybe.parameters = import('baybe.parameters')
-baybe.constraints = import('baybe.constraints')
-baybe.searchspace = import('baybe.searchspace')
-baybe.targets = import('baybe.targets')
-baybe.objectives = import('baybe.objectives')
-baybe.recommenders = import('baybe.recommenders')
-Campaign = import('baybe.campaign')
+#baybe = import('baybe')
+#torch = import('torch')
+#baybe.parameters = import('baybe.parameters')
+#baybe.constraints = import('baybe.constraints')
+#baybe.searchspace = import('baybe.searchspace')
+#baybe.targets = import('baybe.targets')
+#baybe.objectives = import('baybe.objectives')
+#baybe.recommenders = import('baybe.recommenders')
+#Campaign = import('baybe.campaign')
 
 library(goodPPpackage)
 
@@ -394,13 +387,35 @@ Structure
 - plot one convergence plot
 - facet plot for median evals to convergence
 ```{r}
+# Default campaigns
+campaigns_m <- campaigns |>
+  filter(mode=='POS') |>
+  mutate(
+    random_recs = 4L
+  )
+campaigns_m$PPS |> max()
+# All random campaigns
+random_campaigns <- dir('campaigns/switch_afters/parallel/all_random',
+  pattern = '.json$', recursive = TRUE, full.names = TRUE) |>
+  map_dfr(~ {
+    campaign <- loadCampaign(.)
+    measurements <- campaign$measurements
+    bind_cols(
+      random_recs = 800L,
+      seed = factor(as.integer(str_extract(., '(?<=seed\\_)\\d+'))),
+      measurements
+    )
+  })
+random_campaigns |> head()
+
+# Variable switchover campaigns
 rs_campaigns <- dir('campaigns/switch_afters/parallel/20261118', pattern =
 '.json$', recursive = TRUE, full.names = TRUE) |>
   map_dfr(~ {
     campaign <- loadCampaign(.)
     measurements <- campaign$measurements
     bind_cols(
-      random_recs = factor(as.integer(str_extract(., '(?<=after\\_)\\d+'))),
+      random_recs = as.integer(str_extract(., '(?<=after\\_)\\d+')),
       seed = factor(as.integer(str_extract(., '(?<=seed\\_)\\d+'))),
       measurements
     )
@@ -408,6 +423,10 @@ rs_campaigns <- dir('campaigns/switch_afters/parallel/20261118', pattern =
 rs_campaigns |> head()
 
 rs_campaigns_m <- rs_campaigns |>
+  bind_rows(
+    campaigns_m |> select(-c(evals, best, pc, pc.best, converged)),
+    random_campaigns
+  ) |>
   group_by(seed, random_recs) |>
   mutate(
     evals = row_number(),
@@ -431,23 +450,75 @@ fig.randoms <- ggplot(rs_campaigns_m, aes(x = evals, y = pc, color = seed, group
     color = "gray40"
   ) +
   geom_hline(
-    yintercept = 99,
+    yintercept = c(99, 95, 90),
     linetype = 2,
     color = "gray40"
   ) +
   coord_cartesian(ylim = c(85, 100.5)) +
-#  facet_wrap(
-#    ~ random_recs,
-#    labeller = as_labeller(c(POS = "Positive mode", NEG = "Negative mode"))
-#  ) +
+  facet_wrap(
+    ~ random_recs, nrow = 2
+  ) +
   labs(
     x = "Evaluations (4 per batch)",
     y = "PPS (% of best found)"
   )
-#  theme(
-#    legend.position = "bottom"
-#  )
 fig.randoms
+
+# Get evals to converged==TRUE for each seed/random_recs set
+rs_campaigns_m |>
+  group_by(seed, random_recs) |>
+  filter(converged == TRUE) |>
+  summarise(
+    evals.to.converge = min(evals)
+  )
+
+fig.reach = purrr::map_dfr(c(90, 95, 99), ~ rs_campaigns_m |>
+  summarise(
+    evals = if (any(pc.best >= .x)) min(evals[pc.best >= .x]) else NA_integer_,
+    .by = c(seed, random_recs)
+  ) |>
+  mutate(
+    threshold = .x,
+    reached = !is.na(evals),
+    evals = dplyr::coalesce(evals, 850L),
+    fill_seed = dplyr::if_else(reached, seed, NA)
+    )
+) |>
+ggplot(aes(x = factor(random_recs), y = evals, color = seed,
+  group = interaction(seed, threshold))) +
+  geom_hline(yintercept = 800, linetype = 2, color = 'gray60') +
+  geom_point(
+    aes(shape = factor(threshold), fill = fill_seed), 
+    position = position_dodge(width=0.8), 
+    size = 4, stroke = 1) +
+  scale_shape_manual(values = c(21, 25, 22)) +
+  scale_fill_discrete(na.value = NA) +
+  scale_x_discrete(labels = ~ ifelse(
+    .x == '800', 'all', as.integer(.x) / 4
+  )) +
+  scale_y_continuous(breaks = seq(0, 800, 200), labels = ~ .x / 4) +
+  guides(fill = 'none') +
+  annotate('text', x = 0.6, y = 790, label = 'not reached in\n200 batches: ',
+    hjust = 0, vjust = -0.8, size = 3) +
+  labs(
+    x = 'Random batches before BO',
+    y = 'Batches to threshold',
+    shape = 'PPS Threshold (%)'
+  )
+fig.reach
+fig.randoms.reach <- (fig.randoms / fig.reach) +
+  plot_layout(guides = 'collect') +
+  plot_annotation(tag_levels = 'a') &
+  theme(
+    legend.position = 'bottom'
+  )
+fig.randoms.reach
+
+dir.create("figures/randoms", showWarnings = FALSE)
+ggsave("figures/randoms/plot.pdf",
+  plot = fig.randoms.reach, width = 5.167, height = 6.889,
+  units = "in", device = cairo_pdf
+)
 ```
 
 Figure 4: BayBE converges to the optimum faster than random search
