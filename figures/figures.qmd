@@ -496,10 +496,12 @@ ggplot(aes(x = factor(random_recs), y = evals, color = seed,
   scale_x_discrete(labels = ~ ifelse(
     .x == '800', 'all', as.integer(.x) / 4
   )) +
-  scale_y_continuous(breaks = seq(0, 800, 200), labels = ~ .x / 4) +
-  guides(fill = 'none') +
-  annotate('text', x = 0.6, y = 790, label = 'not reached in\n200 batches: ',
-    hjust = 0, vjust = -0.8, size = 3) +
+  scale_y_continuous(breaks = c(seq(0, 800, 200), 850), 
+    labels = ~ ifelse(.x == 850, 'not reached in\n200 batches', .x / 4)
+  ) +
+  guides(fill = 'none', color = 'none') +
+#  annotate('text', x = -Inf, y = 850, label = 'not reached in\n200 batches: ',
+#    hjust = -0.05, vjust = 0.5, size = 2) +
   labs(
     x = 'Random batches before BO',
     y = 'Batches to threshold',
