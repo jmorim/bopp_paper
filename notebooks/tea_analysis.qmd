@@ -305,7 +305,7 @@ plotly::plot_ly(loadings.r, x = ~p1.loading, y = ~r, type = 'scatter',
 
 ## p values
 important.features = bind_cols(
-  feature = rownames(vips),
+  feature = names(vips),
   vip = vips,
   p1.loading = loadings[,1],
   r.t1 = r.opls[,1]
