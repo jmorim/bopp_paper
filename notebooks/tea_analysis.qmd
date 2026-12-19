@@ -308,8 +308,8 @@ important.features = bind_cols(
   feature = rownames(vips),
   vip = vips,
   p1.loading = loadings[,1],
-  r.t1 = r.opls[,1],
-  age.test |> rename(r.age = r)
+  r.t1 = r.opls[,1]
+#  age.test |> rename(r.age = r)
 ) |>
   filter(
     vip > 1,
@@ -380,7 +380,7 @@ ggsave(filename = 'plots/opls_s_plot.pdf', width = 4, height = 3, units = 'in',
 ```
 ggplot for opls
 ```{r}
-opls.model <- readRDS("_rds/opls_model.rds")
+opls.model <- readRDS("_rds/opls_model_pos.rds")
 opls.model
 vips = getVipVn(opls.model)
 scores = getScoreMN(opls.model)
@@ -536,7 +536,7 @@ Doing all of the features. Annotating only important features is faster but
 the computational time for matching everything is trivial and provides some
 ground truths from known compounds like the methylxanthines and catechins.
 ```{r}
-if (!file.exists('_rds/ms2_matches.rds')){
+if (!file.exists('_rds/ms2_matches_pos.rds')){
   ms2.ref <- readRDS('_rds/gnps_polarity.rds')
   # Need to assign ms2 spectra to features
   # important.fts = bind_rows(pos.loadings.r, neg.loadings.r)
