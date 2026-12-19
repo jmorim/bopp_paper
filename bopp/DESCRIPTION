@@ -1,4 +1,4 @@
-Package: goodPPpackage
+Package: bopp
 Title: Bayesian optimizer for xcms centWave peak picking parameters
 Version: 0.0.0.9000
 Authors@R: 

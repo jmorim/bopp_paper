@@ -1,5 +1,5 @@
 ```{r}
-source('R/functions_xcms.r')
+library(bopp)
 library(xcms)
 library(MsBackendMetaboLights)
 library(MetaboCoreUtils)
@@ -14,8 +14,11 @@ library(httpgd)
 library(LCMStools)
 library(ropls)
 library(tidyr)
+library(ggplot2)
+library(patchwork)
 
 hgd()
+hgd_browse()
 dir.create('plots')
 #if(.Platform$OS == 'windows'){
 #  register(bpstart(SnowParam(4, progressbar=FALSE)))
@@ -24,6 +27,22 @@ dir.create('plots')
 #}
 # Had issues with MulticoreParam locking arf at plotting.
 register(bpstart(SnowParam(4, progressbar = FALSE)))
+
+theme.paper = theme_classic(base_size = 9, base_family = 'IPAGothic') +
+  theme(
+    strip.background = element_blank(),
+    panel.background = element_rect(fill = 'grey98', color = NA),
+    legend.background = element_blank(),
+    legend.key = element_blank(),
+    legend.text = element_text(size = rel(0.85)),
+    legend.title = element_text(size = rel(0.85))
+    )
+theme_set(theme.paper)
+
+options(
+  ggplot2.discrete.color = function() scale_color_discrete_qualitative(palette = 'Dark 3'),
+  ggplot2.discrete.fill = function() scale_fill_discrete_qualitative(palette = 'Dark 3')
+)
 ```
 ## Load study data
 ```{r}
@@ -68,18 +87,22 @@ year.colors['NA'] = '#7f7f7f'
 ## Peak picking with optimal parameters
 ```{r}
 # Get from campaign json later
+# Positive mode parameters from campaign
+pos_campaign <-loadCampaign(
+  'campaigns/seeds_for_paper/pp_campaign_results_POS_seed17_20261107_1559.json')
+best_params <- pos_campaign$measurements |> dplyr::slice_max(PPS, n = 1)
 cwp = CentWaveParam(
-  ppm = 6.68,
-  peakwidth = c(3.65, 6.69),
-  noise = 10^5.83,
-  prefilter = c(2, 10^6.21),
+  ppm = best_params$ppm.find,
+  peakwidth = c(best_params$min_peakwidth, best_params$max_peakwidth),
+  noise = 10^best_params$log_noise,
+  prefilter = c(best_params$prefilter_scans, 10^best_params$log_prefilter_intensity),
   snthresh = 0,
   mzdiff = 0.001
 )
 
-peaks = findChromPeaks(pos.data, cwp)
-peaks.beta = chromPeakSummary(peaks, BetaDistributionParam())
-goodPPpackage::ppsFromBeta(peaks.beta[,'beta_cor'])
+peaks <- findChromPeaks(pos.data, cwp)
+peaks_beta <- chromPeakSummary(peaks, BetaDistributionParam())
+peaks_pps <- bopp::ppsFromBeta(peaks_beta[,'beta_cor'])
 ```
 ## Peak data checks
 ```{r}
@@ -215,7 +238,7 @@ plot(pca,
 
 results.filtered = results.filtered[, !is.na(results.filtered$year)]
 pca <- opls(log2(assay(results.filtered, "norm_imputed")) |> t(), scaleC = "pareto", fig.pdfC = "none", predI = 3)
-png('plots/pca.png', width = 1600, height = 1200, res = 150)
+pdf('plots/pca.pdf')
 plot(pca, 
   parPaletteVc = year.colors, 
   parAsColFcVn = sprintf("%02d", colData(results.filtered)$year))
@@ -227,29 +250,36 @@ r1 |> head()
 r1[r1[,1] > 0.95,] |> sort()
 getScoreMN(pca)[,1]
 
+saveRDS(results.filtered, '_rds/results_filtered.rds')
 #plot(getLoadingMN(pca)[,1], r1, xlab = 'p1 loading', ylab = 'correlation with t1')
 ```
 OPLS
 ```{r}
+results.filtered <- readRDS('_rds/results_filtered.rds')
 opls.model = opls(log2(assay(results.filtered, 'norm_imputed')) |> t(),
   colData(results.filtered)$year,
-  scaleC = 'pareto', fig.pdfC = 'none', predI = 1, orthoI = NA, permI = 100)
-png('plots/opls.png', width = 1600, height = 1200, res = 150)
+  scaleC = 'pareto', fig.pdfC = 'none', predI = 1, orthoI = NA, permI = 1000)
+pdf('plots/opls.pdf')
 plot(opls.model,
   parPaletteVc = year.colors, 
   parAsColFcVn = sprintf("%02d", colData(results.filtered)$year))
 dev.off()
-
-getVipVn(opls.model) |> sort(decreasing=TRUE) |> head()
-png('plots/vip_hist.png', width = 800, height = 600, res = 150)
+saveRDS(opls.model, '_rds/opls_model_pos.rds')
+opls.model <- readRDS('_rds/opls_model_pos.rds')
+#png('plots/vip_hist.png', width = 800, height = 600, res = 150)
 hist(getVipVn(opls.model))
-dev.off()
+#dev.off()
+
+# Permutation test results
+getSummaryDF(opls.model)
+#   pR2Y = 0.01, pQ2 = 0.01
 
 vips = getVipVn(opls.model)
 scores = getScoreMN(opls.model)
 loadings = getLoadingMN(opls.model)
 scores |> head()
 vips |> head()
+loadings |> head()
 sort(vips,decreasing=TRUE)[1:10]
 
 r.opls = cor(log2(assay(results.filtered, 'norm_imputed')) |> t(), scores[,1])
@@ -259,15 +289,38 @@ r.opls.filtered = r.opls[r.opls[,1]>0.9]
 r.opls.filtered |> length()
 loadings |> head()
 r.opls |> head()
-loadings.r = bind_cols(feature = rownames(loadings), p1.loading = loadings[,'p1'], r = r.opls[,1])
-png('plots/opls_s_plot.png', width=1600, height=1200, res = 150)
+loadings.r = bind_cols(
+  feature = rownames(loadings), 
+  p1.loading = loadings[,'p1'], 
+  r = r.opls[,1]
+)
+loadings.r.pos <- loadings.r
+
+#png('plots/opls_s_plot.png', width=1600, height=1200, res = 150)
 plot(loadings.r$p1.loading, loadings.r$r)
-dev.off()
+#dev.off()
 # interactive s plot
 plotly::plot_ly(loadings.r, x = ~p1.loading, y = ~r, type = 'scatter',
   mode = 'markers', text = ~feature, hoverinfo = 'text')
 
-# Grab 9 from each end.
+## p values
+important.features = bind_cols(
+  feature = rownames(vips),
+  vip = vips,
+  p1.loading = loadings[,1],
+  r.t1 = r.opls[,1],
+  age.test |> rename(r.age = r)
+) |>
+  filter(
+    vip > 1,
+#    abs(r.age) > 0.8,
+    abs(r.t1) > 0.8,
+#    q <= 0.05
+  )
+important.features |> nrow()
+important.features |> head()
+
+# Grab 9 from each end
 pos.loadings.r = loadings.r |> filter(r > 0.9) |> slice_max(p1.loading, n=9)
 pos.loadings.r
 age.up.features = featureChromatograms(
@@ -278,23 +331,91 @@ sampleData(peaks.filled)$year
 sample.colors = year.colors[sprintf('%02d', sampleData(peaks.filled)$year)]
 sample.colors
 sample.colors[19:22] = year.colors['QC']
-png('plots/age_features.png', width=1600, height=1200, res=150)
+#pdf('plots/age_features.pdf')
 plot(age.up.features, 
   col = sample.colors,
   peakBg = paste0(sample.colors[chromPeaks(age.up.features)[, 'sample']], '15')
 )
-dev.off()
+#dev.off()
 
 neg.loadings.r = loadings.r |> filter(r < -0.9) |> slice_min(p1.loading, n=9)
 neg.loadings.r
 age.down.features = featureChromatograms(
   peaks.filled, features = neg.loadings.r$feature, expandRt=5)
-png('plots/age_down_features.png', width=1600, height=1200, res=150)
+#pdf('plots/age_down_features.pdf')
 plot(age.down.features, 
   col = sample.colors,
   peakBg = paste0(sample.colors[chromPeaks(age.down.features)[, 'sample']], '15')
 )
-dev.off()
+#dev.off()
+
+# ggplot version
+s_plot_data <- loadings.r |>
+  mutate(
+    direction = if_else(p1.loading > 0, 'up', 'down'),
+    shortlist = feature %in% c(pos.loadings.r$feature, neg.loadings.r$feature)
+#    id = if_else(
+#      shortlist, dense_rank(dplyr::desc(if_else(shortlist, p1.loading, NA))), NA)
+  )
+s_plot_data |> filter(shortlist)
+s_plot <- ggplot(s_plot_data, aes(x = p1.loading, y = r)) +
+  scale_x_continuous(expand = expansion(mult = c(0.05, 0.15))) +
+  scale_y_continuous(expand = expansion(mult = c(0.05, 0.08))) +
+  geom_point(alpha = 0.5, size = 0.3, color = 'gray50') +
+  geom_hline(yintercept = c(-0.9, 0.9), linetype = 2, color = 'gray50') +
+  geom_point(data = ~ filter(., shortlist), aes(color = direction), size = 1) +
+  ggrepel::geom_text_repel(
+    data = ~ filter(., shortlist), 
+    aes(label = sub('^FT0*', '', feature)), size = 2, min.segment.length = 0,
+    max.overlaps = Inf
+  ) +
+  scale_color_discrete(labels = c(down = 'decrease with age', up = 'increase with age')) +
+  labs(x = expression(p[1]), y = expression(p(corr)[1]), color = NULL) +
+  theme(legend.position = 'bottom'
+#    legend.position.inside = c(0.2, 0.85)
+  )
+s_plot
+ggsave(filename = 'plots/opls_s_plot.pdf', width = 4, height = 3, units = 'in',
+  device = cairo_pdf)
+```
+ggplot for opls
+```{r}
+opls.model <- readRDS("_rds/opls_model.rds")
+opls.model
+vips = getVipVn(opls.model)
+scores = getScoreMN(opls.model)
+loadings = getLoadingMN(opls.model)
+scores |> head()
+vips |> head()
+scores |> head()
+scores.o <- getScoreMN(opls.model, orthoL = TRUE)
+opls_data <- bind_cols(
+  as.data.frame(scores), as.data.frame(scores.o),
+  as.data.frame(colData(results.filtered))
+)
+# loadings
+opls_data |> head()
+opls_plot <- ggplot(opls_data, aes(x = p1, y = o1, color = factor(year))) +
+  geom_hline(yintercept = 0, color = "grey50") +
+  geom_vline(xintercept = 0, color = "grey50") +
+  geom_point(size = 1.5, alpha = 0.7) +
+  scale_color_viridis_d(name = "Year") +
+  labs(x = "Predictive component", y = "Orthogonal component") +
+  guides(color = guide_legend(nrow = 1, title = 'Year')) +
+  theme(
+    legend.position = "bottom",
+#    legend.position.inside = c(0.75, 0.9),
+    legend.key.size = unit(8, 'pt'), 
+    legend.key.spacing.x = unit(2, 'pt')
+  )
+ggsave("figures/opls_plot.pdf", width = 4, height = 3, units = "in", device = cairo_pdf)
+
+tea_figures <- (opls_plot | s_plot) +
+  plot_layout(widths = c(1, 1.5)) +
+  plot_annotation(tag_levels = "a")
+tea_figures
+ggsave("figures/tea_figures.pdf", tea_figures, width = 5.167, height = 2.583,
+  units = "in", device = cairo_pdf)
 ```
 ## Annotation for important features
 ```{r}
@@ -316,6 +437,19 @@ important.fts
 featureArea(peaks.filled) |> head()
 targets = featureArea(peaks.filled)[important.fts$feature,]
 
+targets |> head()
+target.fts = apply(targets[,c('rtmin','rtmax','mzmin','mzmax')], MARGIN = 1,
+  FUN = filterRanges, object = ms2.spectra.s, spectraVariables = c('rtime',
+  'precursorMz'))
+target.fts
+# Remove features with 0 collected MS2 spectra
+target.fts = target.fts[lengths(target.fts) > 0]
+target.fts.c = concatenateSpectra(target.fts)
+target.fts.c$feature = rep(names(target.fts), lengths(target.fts))
+
+# Redo with larger list of important features
+targets = featureArea(peaks.filled)[important.features$feature,]
+targets |> nrow()
 targets |> head()
 target.fts = apply(targets[,c('rtmin','rtmax','mzmin','mzmax')], MARGIN = 1,
   FUN = filterRanges, object = ms2.spectra.s, spectraVariables = c('rtime',
@@ -364,98 +498,101 @@ since no massbank matches, trying gnps
 library(curl)
 
 # Getting GNPS library
-gnps.tar = './ALL_GNPS_NO_PROPOGATED_SPLITS.mgf.tar.gz'
-curl_download(
-  url = 'https://external.gnps2.org/gnpslibrary/ALL_GNPS_NO_PROPOGATED_SPLITS.mgf.tar.gz',
-  gnps.tar
+if (!file.exists('_rds/gnps_polarity.rds')){
+  gnps.tar = './ALL_GNPS_NO_PROPOGATED_SPLITS.mgf.tar.gz'
+  curl_download(
+    url = 'https://external.gnps2.org/gnpslibrary/ALL_GNPS_NO_PROPOGATED_SPLITS.mgf.tar.gz',
+    gnps.tar
+    )
+  dir.create('gnps')
+  untar(gnps.tar, exdir = 'gnps')
+  gnps.files = dir('gnps', pattern = '\\.mgf', full.names = TRUE)
+  gnps.files
+  ms2.ref = Spectra(gnps.files, source = MsBackendMgf())
+  print(object.size(ms2.ref), units = "MB") # 1868.8 Mb? MB?
+  # Load to RAM
+  ms2.ref = setBackend(ms2.ref, MsBackendMemory())
+  print(object.size(ms2.ref), units = "MB") # 2342.5 MB
+
+  # Filter for positive polarity
+  # GNPS stores polarity as IONMODE
+  ms2.ref$IONMODE |> unique()
+  # Normalize polarity spec
+  ion.mode = tolower(trimws(ms2.ref$IONMODE)) # some entries have trailing whitespace
+  ms2.ref$polarity = case_when(
+    startsWith(ion.mode, 'pos') ~ 1L,
+    startsWith(ion.mode, 'neg') ~ 0L,
+    .default = NA_integer_
   )
-dir.create('gnps')
-untar(gnps.tar, exdir = 'gnps')
-gnps.files = dir('gnps', pattern = '\\.mgf', full.names = TRUE)
-gnps.files
-ms2.ref = Spectra(gnps.files, source = MsBackendMgf())
-print(object.size(ms2.ref), units = "MB") # 1868.8 Mb? MB?
-# Load to RAM
-ms2.ref = setBackend(ms2.ref, MsBackendMemory())
-print(object.size(ms2.ref), units = "MB") # 2342.5 MB
+  #ms2.ref$polarity = ms2.ref[grepl('^pos', trimws(ms2.ref$IONMODE), ignore.case = TRUE)]
+  ms2.ref$polarity |> unique()
 
-# Filter for positive polarity
-# GNPS stores polarity as IONMODE
-ms2.ref$IONMODE |> unique()
-# Normalize polarity spec
-ion.mode = tolower(trimws(ms2.ref$IONMODE)) # some entries have trailing whitespace
-ms2.ref$polarity = case_when(
-  startsWith(ion.mode, 'pos') ~ 1L,
-  startsWith(ion.mode, 'neg') ~ 0L,
-  .default = NA_integer_
-)
-#ms2.ref$polarity = ms2.ref[grepl('^pos', trimws(ms2.ref$IONMODE), ignore.case = TRUE)]
-ms2.ref$polarity |> unique()
-
-table(ms2.ref$polarity, useNA = 'ifany')
-dir.create('_rds')
-saveRDS(ms2.ref, '_rds/gnps_polarity.rds')
+  table(ms2.ref$polarity, useNA = 'ifany')
+  dir.create('_rds')
+  saveRDS(ms2.ref, '_rds/gnps_polarity.rds')
+}
 ```
 Doing all of the features. Annotating only important features is faster but
 the computational time for matching everything is trivial and provides some
 ground truths from known compounds like the methylxanthines and catechins.
 ```{r}
-# Need to assign ms2 spectra to features
-# important.fts = bind_rows(pos.loadings.r, neg.loadings.r)
-# important.fts
-all.ms2.fts <- apply(featureArea(peaks.filled)[, c("rtmin", "rtmax", "mzmin", "mzmax")],
-  MARGIN = 1,
-  FUN = filterRanges, object = ms2.spectra.s, spectraVariables = c(
-    "rtime",
-    "precursorMz"
+if (!file.exists('_rds/ms2_matches.rds')){
+  ms2.ref <- readRDS('_rds/gnps_polarity.rds')
+  # Need to assign ms2 spectra to features
+  # important.fts = bind_rows(pos.loadings.r, neg.loadings.r)
+  # important.fts
+  all.ms2.fts <- apply(featureArea(peaks.filled)[, c("rtmin", "rtmax", "mzmin", "mzmax")],
+    MARGIN = 1,
+    FUN = filterRanges, object = ms2.spectra.s, spectraVariables = c(
+      "rtime",
+      "precursorMz"
+    )
   )
-)
-# remove features without ms2 spectra
-ms2.fts = all.ms2.fts[lengths(all.ms2.fts) > 0]
-ms2.fts.c = concatenateSpectra(ms2.fts)
-ms2.fts.c$feature = rep(names(ms2.fts), lengths(ms2.fts))
+  # remove features without ms2 spectra
+  ms2.fts = all.ms2.fts[lengths(all.ms2.fts) > 0]
+  ms2.fts.c = concatenateSpectra(ms2.fts)
+  ms2.fts.c$feature = rep(names(ms2.fts), lengths(ms2.fts))
 
-match.params = CompareSpectraParam(ppm = 10, tolerance = 0.05, 
-  requirePrecursor = TRUE,
-  THRESHFUN = function(x) which(x >= 0.7))
+  match.params = CompareSpectraParam(ppm = 10, tolerance = 0.05, 
+    requirePrecursor = TRUE,
+    THRESHFUN = function(x) which(x >= 0.7))
 
-# Filter GNPS reference spectra for positive polarity
-ms2.ref.pos = ms2.ref[ms2.ref$polarity == 1L]
-rm(ms2.ref)
-bpstop(bpparam())
-register(SerialParam())
-ms2.matches = matchSpectra(ms2.fts.c, ms2.ref.pos, param = match.params)
+  # Filter GNPS reference spectra for positive polarity
+  ms2.ref.pos = ms2.ref[ms2.ref$polarity == 1L]
+  rm(ms2.ref)
+  bpstop(bpparam())
+  register(SerialParam())
+  ms2.matches = matchSpectra(ms2.fts.c, ms2.ref.pos, param = match.params)
 
-##### save point
-dir.create('_rds')
-saveRDS(ms2.matches, '_rds/ms2_matches.rds')
-ms2.matches = readRDS('_rds/ms2_matches.rds')
+  ##### save point
+  dir.create('_rds')
+  saveRDS(ms2.matches, '_rds/ms2_matches_pos.rds')
+}
+
+ms2.matches = readRDS('_rds/ms2_matches_pos.rds')
 #####
 ms2.matches
 matchedData(ms2.matches)
-#whichQuery(ms2.matches)
-ms2.matches.filtered = ms2.matches[whichQuery(ms2.matches)]
-ms2.matches.filtered # filtered query objects down to matched
+# Filter by precursor ppm
+matches.tmp <- MetaboAnnotation::matches(ms2.matches)
+q.mz <- query(ms2.matches)$precursorMz[matches.tmp$query_idx]
+t.mz <- target(ms2.matches)$precursorMz[matches.tmp$target_idx]
+ppm.error = (q.mz - t.mz) / t.mz * 1e6
+ms2.matches.pc.filtered <- filterMatches(
+  ms2.matches,
+  SelectMatchesParam(index = which(abs(ppm.error) <= 10))
+)
+ms2.matches.pc.filtered
+rm(matches.tmp)
+# filtered query objects down to matched
+ms2.matches.filtered = ms2.matches.pc.filtered[whichQuery(ms2.matches.pc.filtered)]
+ms2.matches.filtered
+rm(ms2.matches.pc.filtered)
 
 ms2.matches.results = matchedData(ms2.matches.filtered)
 
-# Use best match and remove extra matches
-###ms2.matches.results.split = ms2.matches.results |>
-###  split(f = paste(ms2.matches.results$feature, ms2.matches.results$target_INCHI)) |>
-###  lapply(function(x) {
-###    x[which.max(x$score),]
-###  }) |>
-###  do.call(what = rbind)
-###ms2.matches.results.split.tmp = ms2.matches.results.split
-###
-#### Testing dplyr version of this
-###ms2.matches.results.small = ms2.matches.results |>
-###  as_tibble() |>
-###  group_by(feature, target_SMILES) |> # why'd i group by target_SMILES?
-###  slice_max(score, n = 1, with_ties = FALSE) |>
-###  ungroup()
-
-ms2.matches.results.small = ms2.matches.results |>
+# Use best match and remove extra matches and filter precursor by ppm
+ms2.matches.results.small <- ms2.matches.results |>
   as_tibble() |>
   group_by(feature) |> # why'd i group by target_SMILES?
   slice_max(score, n = 1, with_ties = FALSE) |>
@@ -467,7 +604,6 @@ ms2.matches.results.small
 ```{r}
 target.fts.c$feature |> unique() |> length() # List shorter because fts with 0 MS2 spectra 
 # removed
-#ms2.matches.results.small
 #ms2.matches.results.small |> filter(feature %in% target.fts.c$feature)
 #ms2.matches.results.small |> colnames()
 ms2.matches.results.small |> 
@@ -479,27 +615,84 @@ dir.create('results')
 ms2.matches.results.small |> 
   filter(feature %in% target.fts.c$feature) |>
   write_csv('results/ms2_matches_results_small.csv')
+
+# Writing all compounds
+ms2.matches.results.small |>
+  write_csv('results/ms2_matches_results_all.csv')
+```
+Remaking s plot with annotations
+```{r}
+# ggplot version
+s_plot_data <- loadings.r |>
+  mutate(
+    direction = if_else(p1.loading > 0, 'up', 'down'),
+    shortlist = feature %in% c(important.features$feature)
+#    id = if_else(
+#      shortlist, dense_rank(dplyr::desc(if_else(shortlist, p1.loading, NA))), NA)
+  )
+p1.cutoff <- abs(loadings[1, 1]) / vips[1]
+p1.cutoff
+s_plot_data |> filter(shortlist)
+s_plot <-ggplot(s_plot_data, aes(x = p1.loading, y = r)) +
+  scale_x_continuous(expand = expansion(mult = c(0.05, 0.15))) +
+  scale_y_continuous(expand = expansion(mult = c(0.05, 0.08))) +
+  geom_point(alpha = 0.5, size = 0.3, color = 'gray50') +
+  geom_vline(xintercept = c(-p1.cutoff, p1.cutoff), linetype = 2, color = 'gray50') +
+  geom_vline(xintercept = 0, linetype = 1, color = 'gray50') +
+  geom_hline(yintercept = c(-0.8, 0.8), linetype = 2, color = 'gray50') +
+  geom_hline(yintercept = 0, linetype = 1, color = 'gray50') +
+  geom_point(data = ~ filter(., shortlist), aes(color = direction), size = 1) +
+#  ggrepel::geom_text_repel(
+#    data = ~ filter(., shortlist), 
+#    aes(label = sub('^FT0*', '', feature)), size = 2, min.segment.length = 0,
+#    max.overlaps = Inf
+#  ) +
+  scale_color_discrete(labels = c(down = 'decrease with age', up = 'increase with age')) +
+  labs(x = expression(p[1]), y = expression(r), color = NULL) +
+  theme(legend.position = 'bottom'
+#    legend.position.inside = c(0.2, 0.85)
+  )
+s_plot
+ggsave(filename = 'plots/opls_s_plot.pdf', width = 4, height = 3, units = 'in',
+  device = cairo_pdf)
+tea_figures <- (opls_plot | s_plot) +
+  plot_layout(widths = c(1, 1.5)) +
+  plot_annotation(tag_levels = "a")
+tea_figures
+ggsave("figures/tea_figures.pdf", tea_figures, width = 5.167, height = 2.583,
+  units = "in", device = cairo_pdf)
+```
+Numbers for paper
+```{r}
+# Total features
+results.filtered
+# Important features
+important.features |> nrow()
+# GNPS matches
+ms2.matches.results.small |> nrow() # 1111
+ms2.matches.results.small |> 
+  filter(feature %in% target.fts.c$feature) |> nrow() # 84
 ```
 
 ## Targeted matching from known compounds
 Includes theanine, caffeine, theobromine, gallic acid, and (epi)-(gallo)catechin(gallates),
 CGAs?
 ```{r}
-known.matches <- ms2.matches.results.small |>
-  as_tibble() |>
-  filter(grepl(
-    'caffeine|theobromine|theanine|gallic|chlorogenic|catechin|gallocatechin|theogallin',
-    target_NAME,
-    ignore.case = TRUE
-  ))
-known.matches |> colnames()
-
+#known.matches <- ms2.matches.results.small |>
+#  as_tibble() |>
+#  filter(grepl(
+#    'caffeine|theobromine|theanine|gallic|chlorogenic|catechin|gallocatechin|theogallin',
+#    target_NAME,
+#    ignore.case = TRUE
+#  ))
+#known.matches |> colnames()
+#
 library(httr2)
-request('https://npclassifier.gnps2.org/classify') |>
-  req_url_query(smiles = "Cn1cnc2c1c(=O)n(C)c(=O)n2C") |>
-  req_perform() |>
-  resp_body_json(check_type = FALSE) # labels json return as html for some reason
-
+#request('https://npclassifier.gnps2.org/classify') |>
+#  req_url_query(smiles = "Cn1cnc2c1c(=O)n(C)c(=O)n2C") |>
+#  req_perform() |>
+#  resp_body_json(check_type = FALSE) # labels json return as html for some reason
+#
 distinct(ms2.matches.results.small, target_SMILES)
 length(ms2.matches.results.small$target_SMILES)
 classes <- distinct(ms2.matches.results.small, target_SMILES) |>
@@ -520,48 +713,501 @@ classes <- distinct(ms2.matches.results.small, target_SMILES) |>
   mutate(across(ends_with('_results'), ~ map_chr(.x, ~ paste(unlist(.x), collapse = ';'))),
   across(ends_with('_results'), ~ na_if(.x, '')))
 classes
+
+# Pick  up here tomorrow copying negative mode classifier
+
 #classes = classes |>
 #  unnest_wider(np) |>
 #  mutate(across(ends_with('_results'), ~ map_chr(.x, ~ paste(unlist(.x), collapse = ';'))),
 #  across(ends_with('_results'), ~ na_if(.x, '')))
 matches.class.annotated = ms2.matches.results.small |>
   left_join(classes, by = 'target_SMILES', relationship = 'many-to-one')
-matches.class.annotated |> select(
-    feature, target_NAME, target_SMILES, class_results, superclass_results, pathway_results
-) |> dplyr::count(pathway_results, sort =  TRUE)
+saveRDS(matches.class.annotated, '_rds/ms2_matches_annotated_pos.rds')
+matches.class.annotated <- readRDS('_rds/ms2_matches_annotated_pos.rds')
+class.table.pos <- matches.class.annotated |> 
+  select(
+    feature, 
+    target_NAME, 
+    target_SMILES, 
+    pathway_results,
+    superclass_results, 
+    class_results, 
+) |> 
+  inner_join(loadings.r.pos, by = 'feature') |>
+  filter(!is.na(class_results)) |>
+  summarise(
+    r.min = min(r),
+    r.max = max(r),
+    r = median(r),
+    features = n(),
+    .by = c(superclass_results, class_results, target_SMILES)
+  )
+class.boxplot.pos <- class.table.pos |>
+  mutate(compounds = n(), .by = superclass_results) |>
+  dplyr::filter(compounds >= 3) |>
+  mutate(
+    label = paste0(superclass_results, ' (', compounds, ')'),
+    label = reorder(label, compounds)
+  ) |>
+  ggplot(aes(x = r, y = label)) +
+  geom_vline(xintercept = 0, linetype = 2, color = 'gray50') +
+  geom_boxplot(
+    outlier.shape = NA, width = 0.6, linewidth = 0.3, fill = 'gray90'
+  ) +
+  geom_jitter(height = 0.15, width = 0, size = 0.6, alpha = 0.5) +
+  scale_x_continuous(limits = c(-1, 1)) +
+  labs(x = 'r (down with age < 0 < up with age)', y = NULL)
+class.boxplot.pos
+dir.create('figures/tea', recursive = TRUE)
+ggsave('figures/tea/class_boxplot.pdf', class.boxplot, width = 5.167,
+  height = 2*5.167, units = 'in', device = cairo_pdf)
+# matches.class.annotated |>
+#   slice_max(score, n = 1, by = feature, with_ties = FALSE) |>
+#   inner_join(loadings.r, by = 'feature') |>
+#   mutate(category = case_when(
+#     grepl('Flavonoids', superclass_results) ~ 'Flavonoids',
+#     grepl('Amino acids', pathway_results) ~ 'Amino acids',
+#     grepl('Fatty acids', pathway_results) ~ 'Fatty acyls',
+#     .default = 'Other'
+#   )) |>
+#   summarise(n = n(), up = sum(r > 0), down = sum(r < 0), median.r = median(r), .by = category)
 
-matches.class.annotated |>
-  slice_max(score, n = 1, by = feature, with_ties = FALSE) |>
-  inner_join(loadings.r, by = 'feature') |>
-  mutate(category = case_when(
-    grepl('Flavonoids', superclass_results) ~ 'Flavonoids',
-    grepl('Amino acids', pathway_results) ~ 'Amino acids',
-    grepl('Fatty acids', pathway_results) ~ 'Fatty acyls',
-    .default = 'Other'
-  )) |>
-  summarise(n = n(), up = sum(r > 0), down = sum(r < 0), median.r = median(r), .by = category)
+# matches.class.annotated |>
+#   slice_max(score, n = 1, by = feature, with_ties = FALSE) |>
+#   inner_join(loadings.r, by = 'feature') |>
+#   mutate(category = case_when(
+#     grepl('Flavonoids', superclass_results) ~ 'Flavonoids',
+#     grepl('Amino acids', pathway_results) ~ 'Amino acids',
+#     grepl('Fatty acids', pathway_results) ~ 'Fatty acyls',
+#     .default = 'Other'
+#   )) |>
+#   filter(category=='Flavonoids') |>
+#   summarise(n = n(), up = sum(r > 0), down = sum(r < 0), median.r = median(r), .by = isglycoside)
 
-matches.class.annotated |>
-  slice_max(score, n = 1, by = feature, with_ties = FALSE) |>
-  inner_join(loadings.r, by = 'feature') |>
-  mutate(category = case_when(
-    grepl('Flavonoids', superclass_results) ~ 'Flavonoids',
-    grepl('Amino acids', pathway_results) ~ 'Amino acids',
-    grepl('Fatty acids', pathway_results) ~ 'Fatty acyls',
-    .default = 'Other'
-  )) |>
-  filter(category=='Flavonoids') |>
-  summarise(n = n(), up = sum(r > 0), down = sum(r < 0), median.r = median(r), .by = isglycoside)
-saveRDS(matches.class.annotated,
-  '_rds/ms2_matches_results_small_annotated.rds')
- ```
-Figures for tea results
-[ ] - Get OPLS data for ggplot
-[ ] - 
+# matches.class.annotated
+```
+
+# Negative mode
  ```{r}
+rm(pos.data)
+neg_campaign <-loadCampaign(
+  'campaigns/seeds_for_paper/pp_campaign_results_NEG_seed17_20261107_1629.json')
+best_params <- neg_campaign$measurements |> dplyr::slice_max(PPS, n = 1)
+cwp <- CentWaveParam(
+  ppm = best_params$ppm.find,
+  peakwidth = c(best_params$min_peakwidth, best_params$max_peakwidth),
+  noise = 10^best_params$log_noise,
+  prefilter = c(best_params$prefilter_scans, 10^best_params$log_prefilter_intensity),
+  snthresh = 0,
+  mzdiff = 0.001
+)
 
- ```
+peaks <- findChromPeaks(neg.data, cwp)
+peaks_beta <- chromPeakSummary(peaks, BetaDistributionParam())
+peaks_pps <- bopp::ppsFromBeta(peaks_beta[,'beta_cor'])
+peaks.merged <- refineChromPeaks(
+  peaks,
+  MergeNeighboringPeaksParam(
+    expandRt = 1,
+    expandMz = 0,
+    minProp = 0.9
+  )
+)
+plot.examples = function(peak_names, peaks_object) {
+  par = par(mfrow=c(4,4))
+  peaks_info <- chromPeaks(peaks_object)[peak_names, ]
+  chroms <- chromPeakChromatograms(
+    peaks_object,
+    peaks = peak_names,
+    expandRt = 10
+  )
+  walk(
+    seq_along(chroms),
+    ~ {
+      plot(
+        chroms[., 1],
+        main = peak_names[.],
+        sub = rownames(sampleData(peaks_object))[peaks_info[., 'sample']]
+      )
+    }
+  )
+  par(par)
+}
+set.seed(17)
+example.peaks <- chromPeaks(peaks.merged) |> rownames() |> sample(16)
+plot.examples(example.peaks, peaks.merged)
 
+peaks.grouped <- groupChromPeaks(
+  peaks.merged,
+  PeakDensityParam(
+    binSize = 0.002,
+    bw = 2,
+    minFraction = 0.5,
+    ppm = 9,
+    sampleGroups = coalesce(as.character(sampleData(peaks.merged)$year), 'QC')
+  )
+)
+peaks.filled <- fillChromPeaks(peaks.grouped, ChromPeakAreaParam())
+
+na_unidis <- function(x) {
+  na <- is.na(x)
+  if  (any(na)) {
+    min <- min(x, na.rm = TRUE)
+    x[na] <- runif(sum(na), min = min / 2, max = min)
+  }
+  x
+}
+
+results.se <- quantify(
+  peaks.filled, 
+  method = 'sum', 
+  value = 'into', 
+  filled = FALSE)
+
+assays(results.se)$raw_filled <- featureValues(
+  peaks.filled,
+  method = 'sum',
+  filled = TRUE
+)
+set.seed(17)
+tmp <- apply(assay(results.se, 'raw_filled'), MARGIN = 1, na_unidis)
+assays(results.se)$raw_filled_imp <- t(tmp)
+rm(tmp)
+mdns <- apply(assay(results.se, 'raw_filled'), MARGIN = 2, median, na.rm = TRUE)
+nf_mdn <- mdns / median(mdns)
+
+assays(results.se)$norm <- sweep(assay(results.se, 'raw_filled'),
+  MARGIN = 2,
+  nf_mdn, FUN = '/')
+assays(results.se)$norm_imputed <- sweep(assay(results.se, 'raw_filled_imp'),
+  MARGIN = 2,
+  nf_mdn, FUN = '/')
+
+pca <- opls(log2(assay(results.se, 'norm_imputed')) |> t(), scaleC = 'pareto',
+  fig.pdfC = 'none')
+names(year.colors)[names(year.colors) == 'NA'] <- 'QC'
+year.colors
+
+plot(pca,
+  parPaletteVc = year.colors,
+  parAsColFcVn = sprintf('%02d', colData(results.se)$year),
+  plotSubC = 'normalized, imputed, pareto scaled')
+
+filter.dratio <- DratioFilter(threshold = 0.2,
+  qcIndex = is.na(results.se$year),
+  studyIndex = !is.na(results.se$year),
+  mad = TRUE)
+
+results.filtered <- filterFeatures(
+  results.se,
+  filter = filter.dratio,
+  assay = 'norm_imputed'
+)
+results.filtered <- results.filtered[, !is.na(results.filtered$year)]
+pca <- opls(log2(assay(results.filtered, 'norm_imputed')) |> t(), scaleC = 'pareto',
+  fig.pdfC = 'none', predI = 3)
+pdf('plots/pca_neg.pdf')
+plot(pca, parPaletteVc = year.colors, parAsColFcVn = sprintf('%02d',
+  colData(results.filtered)$year))
+dev.off()
+
+saveRDS(results.filtered.neg, '_rds/results_filtered_neg.rds')
+results.filtered.neg <- readRDS('_rds/results_filtered_neg.rds')
+# OPLS model
+opls.model <- opls(log2(assay(results.filtered.neg, 'norm_imputed')) |> t(),
+  colData(results.filtered.neg)$year,
+  scaleC = 'pareto', fig.pdfC = 'none', predI = 1, orthoI = NA, permI = 1000)
+pdf('plots/opls_neg.pdf')
+plot(opls.model,
+  parPaletteVc = year.colors,
+  parAsColFcVn = sprintf('%02d', colData(results.filtered)$year))
+dev.off()
+saveRDS(opls.model, '_rds/opls_model_neg.rds')
+
+opls.model <- readRDS('_rds/opls_model_neg.rds')
+getSummaryDF(opls.model)
+vips <- getVipVn(opls.model)
+scores <- getScoreMN(opls.model)
+scores.o <- getScoreMN(opls.model, orthoL = TRUE)
+loadings <- getLoadingMN(opls.model)
+r.opls <- cor(log2(assay(results.filtered.neg, 'norm_imputed')) |> t(), scores[,1])
+opls_data <- bind_cols(
+  as.data.frame(scores), as.data.frame(scores.o),
+  as.data.frame(colData(results.filtered.neg))
+)
+opls_plot_neg <- ggplot(opls_data, aes(x = p1, y = o1, color = factor(year))) +
+  geom_hline(yintercept = 0, color = 'gray50') +
+  geom_vline(xintercept = 0, color = 'gray50') +
+  geom_point(size = 1.5, alpha = 0.7) +
+  scale_color_viridis_d(name = 'Year') +
+  labs(x = 'Predictive component', y = 'Orthogonal component') +
+  guides(color = guide_legend(nrow = 1, title = 'Year')) +
+  theme(
+    legend.position = 'bottom',
+    legend.key.size = unit(8, 'pt'),
+    legend.key.spacing.x = unit(2, 'pt')
+  )
+opls_plot_neg
+ggsave(
+  'figures/opls_plot_neg.pdf', 
+  width = 4, height = 3, units = 'in', 
+  device = cairo_pdf)
+
+loadings.r <- bind_cols(
+  feature = rownames(loadings),
+  p1.loading = loadings[, 'p1'],
+  r = r.opls[,1]
+)
+loadings.r.neg <- loadings.r
+important.features <- bind_cols(
+  feature = names(vips),
+  vip = vips,
+  p1.loading = loadings[,1],
+  r.t1 = r.opls[,1]
+) |>
+  filter(
+    vip > 1,
+    abs(r.t1) > 0.8
+  )
+important.features
+s_plot_data <- loadings.r |>
+  mutate(
+    direction = if_else(p1.loading > 0, 'up', 'down'),
+    shortlist = feature %in% important.features$feature
+  )
+loadings.r |> head()
+important.features$feature
+loadings.r$feature %in% important.features$feature |> head()
+s_plot_data |> head()
+p1.cutoff <- abs(loadings[1, 1]) / vips[1]
+s_plot_neg <- ggplot(
+  s_plot_data, aes(x = p1.loading, y = r)
+) +
+  scale_x_continuous(expand = expansion(mult = c(0.05, 0.15))) +
+  scale_y_continuous(expand = expansion(mult = c(0.05, 0.08))) +
+  geom_point(alpha = 0.5, size = 0.3, color = 'gray50') +
+  geom_vline(xintercept = c(-p1.cutoff, p1.cutoff), linetype = 2, color = 'gray50') +
+  geom_vline(xintercept = 0, color = 'gray50') +
+  geom_hline(yintercept = 0, color = 'gray50') +
+  geom_point(data = ~ filter(., shortlist), aes(color = direction), size = 1) +
+  scale_color_discrete(labels = c(down = 'decrease with age', up = 'increase with age')) +
+  labs(x = expression(p[1]), y = expression(r), color = NULL) +
+  theme(legend.position = 'bottom')
+s_plot_neg
+
+tea_figures_neg <- (opls_plot_neg | s_plot_neg) +
+  plot_layout(widths = c(1, 1.5)) +
+  plot_annotation(tag_levels= 'a')
+tea_figures_neg
+ggsave('figures/tea_figures_neg.pdf', tea_figures_neg, width = 5.167,
+  height = 2.583, units = 'in', device = cairo_pdf)
+
+library(AnnotationHub)
+library(MetaboAnnotation)
+library(MsBackendMgf)
+
+ms2.data = peaks.filled |> filterMsLevel(2L)
+ms2.spectra = spectra(ms2.data)
+# Scale peaks so fragments add up to 1
+#lengths(ms2.spectra)
+ms2.spectra.s = ms2.spectra[lengths(ms2.spectra) > 1] |> scalePeaks()
+rm(ms2.spectra)
+ms2.spectra.s = setBackend(ms2.spectra.s, MsBackendMemory())
+ms2.spectra.s = applyProcessing(ms2.spectra.s)
+
+if (!file.exists('_rds/ms2_matches_neg.rds')) {
+  ms2.ref <- readRDS('_rds/gnps_polarity.rds')
+  all.ms2.fts <- apply(featureArea(peaks.filled)[, c('rtmin', 'rtmax', 'mzmin', 'mzmax')],
+    MARGIN = 1,
+    FUN = filterRanges, object = ms2.spectra.s, spectraVariables = c(
+      'rtime',
+      'precursorMz'
+    ))
+
+  # remove features without ms2 spectra
+  ms2.fts = all.ms2.fts[lengths(all.ms2.fts) > 0]
+  ms2.fts.c = concatenateSpectra(ms2.fts)
+  ms2.fts.c$feature = rep(names(ms2.fts), lengths(ms2.fts))
+
+  match.params = CompareSpectraParam(ppm = 10, tolerance = 0.05, 
+    requirePrecursor = TRUE,
+    THRESHFUN = function(x) which(x >= 0.7))
+
+  # Filter GNPS reference spectra for negative polarity
+  ms2.ref$polarity |> unique()
+  ms2.ref.neg = ms2.ref[ms2.ref$polarity == 0L]
+  rm(ms2.ref)
+  bpstop(bpparam())
+  register(SerialParam())
+  ms2.matches = matchSpectra(ms2.fts.c, ms2.ref.neg, param = match.params)
+  saveRDS(ms2.matches, '_rds/ms2_matches_neg.rds')
+}
+
+ms2.matches <- readRDS('_rds/ms2_matches_neg.rds')
+ms2.matches
+matches.tmp <- MetaboAnnotation::matches(ms2.matches)
+q.mz <- query(ms2.matches)$precursorMz[matches.tmp$query_idx]
+t.mz <- target(ms2.matches)$precursorMz[matches.tmp$target_idx]
+ppm.error <- (q.mz - t.mz) / t.mz * 1e6
+ms2.matches.pc.filtered <- filterMatches(
+  ms2.matches,
+  SelectMatchesParam(index = which(abs(ppm.error) <= 10))
+)
+ms2.matches.pc.filtered
+rm(matches.tmp)
+ms2.matches.filtered <- ms2.matches.pc.filtered[whichQuery(ms2.matches.pc.filtered)]
+ms2.matches.filtered
+ms2.matches.results <- matchedData(ms2.matches.filtered)
+ms2.matches.results.small <- ms2.matches.results |>
+  as_tibble() |>
+  group_by(feature) |>
+  slice_max(score, n =  1, with_ties = FALSE) |>
+  ungroup()
+ms2.matches.results.small
+
+# Filter to important features
+library(readr)
+ms2.matches.results.small |>
+  filter(feature %in% important.features$feature) |>
+  write_csv('results/ms2_matches_results_small_neg.csv')
+# All annotations
+ms2.matches.results.small |>
+  write_csv('results/ms2_matches_results_all_neg.csv')
+
+important.features
+
+library(httr2)
+distinct(ms2.matches.results.small, target_SMILES)
+length(ms2.matches.results.small$target_SMILES)
+classes <- distinct(ms2.matches.results.small, target_SMILES) |>
+  mutate(
+    np = map(
+      target_SMILES,
+      ~ {
+        resp = request('https://npclassifier.gnps2.org/classify') |>
+          req_url_query(smiles = .x) |>
+          req_error(is_error = function(resp) FALSE) |>
+          req_perform()
+        if (resp_status(resp) != 200) return(NULL)
+        resp_body_json(resp, check_type = FALSE)
+      }
+    )
+  ) |>
+  unnest_wider(np) |>
+  mutate(across(ends_with('_results'), ~ map_chr(.x, ~ paste(unlist(.x), collapse = ';'))),
+  across(ends_with('_results'), ~ na_if(.x, '')))
+classes
+
+matches.class.annotated <- ms2.matches.results.small |>
+  left_join(classes, by = 'target_SMILES', relationship = 'many-to-one')
+
+class.table.neg <- matches.class.annotated |>
+  select(
+    feature, 
+    target_NAME, 
+    target_SMILES, 
+    pathway_results, 
+    superclass_results, 
+    class_results
+  ) |>
+  inner_join(loadings.r.neg, by = 'feature') |>
+  filter(!is.na(class_results)) |>
+  summarise(
+    r.min = min(r),
+    r.max = max(r),
+    r = median(r),
+    features = n(),
+    .by = c(superclass_results, class_results, target_SMILES)
+  )
+class.boxplot_neg <- class.table.neg |>
+  mutate(compounds = n(), .by = superclass_results) |>
+  dplyr::filter(compounds >= 3) |>
+  mutate(
+    label = paste0(superclass_results, ' (', compounds, ')'),
+    label = reorder(label, compounds)
+  ) |>
+  ggplot(aes(x = r, y = label)) +
+  geom_vline(xintercept = 0, linetype = 2, color = 'gray50') +
+  geom_boxplot(
+    outlier.shape = NA, width = 0.6, linewidth = 0.3, fill = 'gray90'
+  ) +
+  geom_jitter(height = 0.15, width = 0, size = 0.6, alpha = 0.5) +
+  scale_x_continuous(limits = c(-1, 1)) +
+  labs(x = 'r (down with age < 0 < up with age)', y = NULL)
+class.boxplot_neg
+dir.create('figures/tea', recursive = TRUE)
+ggsave('figures/tea/class_boxplot_neg.pdf', class.boxplot_neg, width = 5.167,
+  height = 2*5.167, units = 'in', device = cairo_pdf)
+
+# Features per pathway
+matches.class.annotated |> select(
+  feature, target_NAME, target_SMILES, class_results, superclass_results,
+  pathway_results
+) |> dplyr::count(pathway_results, sort = TRUE)
+
+saveRDS(matches.class.annotated, '_rds/ms2_matches_results_small_annotated_neg.rds')
+
+# Total features
+results.filtered
+# Important features
+important.features |> nrow()
+# GNPS matches
+ms2.matches.results.small |> nrow() # 798
+ms2.matches.results.small |> 
+  filter(feature %in% important.features$feature) |> nrow() # 61
+```
+Tea figures
+```{r}
+opls_figures <- (opls_plot | s_plot + facet_grid(rows = vars('positive'))) / 
+  (opls_plot_neg | s_plot_neg + facet_grid(rows = vars('negative'))) +
+  plot_layout(widths = c(1, 1.5), guides = 'collect') +
+  plot_annotation(tag_levels = 'a') &
+  theme(legend.position = 'bottom')
+opls_figures
+ggsave('figures/tea_opls.pdf', opls_figures, width = 5.167, height = 4*5.167,
+  units = 'in', device = cairo_pdf)
+
+box.data <- bind_rows(
+  positive = class.table.pos,
+  negative = class.table.neg,
+  .id = 'mode'
+) |>
+  mutate(matches = n(), .by = c(mode, superclass_results)) |>
+  dplyr::filter(matches >= 3) |>
+  mutate(total = n(), .by = superclass_results) |>
+  mutate(superclass_results = reorder(superclass_results, total))
+class.boxplots <- ggplot(
+  box.data,
+  aes(x = r, y = superclass_results, color = mode)
+  ) +
+  geom_vline(xintercept = 0, linetype = 2, color = 'gray50') +
+  geom_boxplot(
+    outlier.shape = NA, width = 0.7, linewidth = 0.3, fill = NA,
+    position = position_dodge(width = 0.8, preserve = 'single')
+  ) +
+  geom_point(
+    size = 0.5, alpha = 0.5,
+    position = position_jitterdodge(
+      jitter.width = 0.15, jitter.height = 0, dodge.width = 0.8
+    )
+  ) +
+  geom_text(
+    data = ~ distinct(.x, mode, superclass_results, matches),
+    aes(x = 1.08, label = matches),
+    size = 2.2, hjust = 0,
+    position = position_dodge(width = 0.8), show.legend = FALSE
+  ) +
+  scale_color_manual(
+    values = c(positive = 'firebrick', negative = 'gray10'),
+    breaks = c('positive', 'negative')
+  ) +
+  scale_x_continuous(limits = c(-1, 1.15), breaks = seq(-1, 1, 0.5)) +
+  labs(x = 'r (down with age < 0 < up with age)', y = NULL, color = NULL) +
+  theme(legend.position = 'bottom')
+class.boxplots
+ggsave('figures/tea/class_boxplots.pdf', class.boxplots, width = 5.167,
+  height = 6, units = 'in', device = cairo_pdf)
+```
 Supplementary: Exploring known compounds
 ```{r}
 # 307 for gallocatechin/epigallocatechin
