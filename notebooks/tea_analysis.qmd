@@ -1164,7 +1164,7 @@ opls_figures <- (opls_plot | s_plot + facet_grid(rows = vars('positive'))) /
   plot_annotation(tag_levels = 'a') &
   theme(legend.position = 'bottom')
 opls_figures
-ggsave('figures/tea_opls.pdf', opls_figures, width = 5.167, height = 4*5.167,
+ggsave('figures/tea_opls.pdf', opls_figures, width = 5.167, height = 4,
   units = 'in', device = cairo_pdf)
 
 box.data <- bind_rows(
@@ -1207,6 +1207,28 @@ class.boxplots <- ggplot(
 class.boxplots
 ggsave('figures/tea/class_boxplots.pdf', class.boxplots, width = 5.167,
   height = 6, units = 'in', device = cairo_pdf)
+
+class.boxplots
+tea_figures <- (opls_plot | s_plot + facet_grid(rows = vars('positive'))) / 
+  (opls_plot_neg | s_plot_neg + facet_grid(rows = vars('negative'))) /
+  class.boxplots +
+  plot_layout(widths = c(1, 1.5), guides = 'collect') +
+  plot_annotation(tag_levels = 'a') &
+  theme(legend.position = 'bottom')
+
+row_pos <- (opls_plot | s_plot + facet_grid(rows = vars('positive'))) +
+  plot_layout(widths = c(1, 1.5))
+row_neg <- (opls_plot_neg | s_plot_neg + facet_grid(rows = vars('negative'))) +
+  plot_layout(widths = c(1, 1.5))
+tea_figures <- (row_pos / row_neg + plot_layout(guides='collect') &
+  theme(legend.position = 'bottom')) / 
+  class.boxplots +
+  plot_layout(heights = c(1, 1, 1.5)) +
+  plot_annotation(tag_levels = 'a')
+tea_figures
+
+tea_figures <- opls_figures + class.boxplots
+tea_figures
 ```
 Supplementary: Exploring known compounds
 ```{r}
