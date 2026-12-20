@@ -759,7 +759,7 @@ class.boxplot.pos <- class.table.pos |>
   labs(x = 'r (down with age < 0 < up with age)', y = NULL)
 class.boxplot.pos
 dir.create('figures/tea', recursive = TRUE)
-ggsave('figures/tea/class_boxplot.pdf', class.boxplot, width = 5.167,
+ggsave('figures/tea/class_boxplot.pdf', class.boxplot.pos, width = 5.167,
   height = 2*5.167, units = 'in', device = cairo_pdf)
 # matches.class.annotated |>
 #   slice_max(score, n = 1, by = feature, with_ties = FALSE) |>
@@ -911,7 +911,7 @@ plot(pca, parPaletteVc = year.colors, parAsColFcVn = sprintf('%02d',
   colData(results.filtered)$year))
 dev.off()
 
-saveRDS(results.filtered.neg, '_rds/results_filtered_neg.rds')
+saveRDS(results.filtered, '_rds/results_filtered_neg.rds')
 results.filtered.neg <- readRDS('_rds/results_filtered_neg.rds')
 # OPLS model
 opls.model <- opls(log2(assay(results.filtered.neg, 'norm_imputed')) |> t(),
