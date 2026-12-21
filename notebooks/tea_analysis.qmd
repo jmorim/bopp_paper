@@ -740,6 +740,7 @@ class.table.pos <- matches.class.annotated |>
     r.max = max(r),
     r = median(r),
     features = n(),
+    important = any(feature %in% important.features$feature),
     .by = c(superclass_results, class_results, target_SMILES)
   )
 class.boxplot.pos <- class.table.pos |>
@@ -924,18 +925,18 @@ plot(opls.model,
 dev.off()
 saveRDS(opls.model, '_rds/opls_model_neg.rds')
 
-opls.model <- readRDS('_rds/opls_model_neg.rds')
-getSummaryDF(opls.model)
-vips <- getVipVn(opls.model)
-scores <- getScoreMN(opls.model)
-scores.o <- getScoreMN(opls.model, orthoL = TRUE)
-loadings <- getLoadingMN(opls.model)
-r.opls <- cor(log2(assay(results.filtered.neg, 'norm_imputed')) |> t(), scores[,1])
-opls_data <- bind_cols(
-  as.data.frame(scores), as.data.frame(scores.o),
+opls.model.neg <- readRDS('_rds/opls_model_neg.rds')
+getSummaryDF(opls.model.neg)
+vips.neg <- getVipVn(opls.model.neg)
+scores.neg <- getScoreMN(opls.model.neg)
+scores.o.neg <- getScoreMN(opls.model.neg, orthoL = TRUE)
+loadings.neg <- getLoadingMN(opls.model.neg)
+r.opls.neg <- cor(log2(assay(results.filtered.neg, 'norm_imputed')) |> t(), scores.neg[,1])
+opls_data.neg <- bind_cols(
+  as.data.frame(scores.neg), as.data.frame(scores.o.neg),
   as.data.frame(colData(results.filtered.neg))
 )
-opls_plot_neg <- ggplot(opls_data, aes(x = p1, y = o1, color = factor(year))) +
+opls_plot_neg <- ggplot(opls_data.neg, aes(x = p1, y = o1, color = factor(year))) +
   geom_hline(yintercept = 0, color = 'gray50') +
   geom_vline(xintercept = 0, color = 'gray50') +
   geom_point(size = 1.5, alpha = 0.7) +
@@ -953,33 +954,30 @@ ggsave(
   width = 4, height = 3, units = 'in', 
   device = cairo_pdf)
 
-loadings.r <- bind_cols(
-  feature = rownames(loadings),
-  p1.loading = loadings[, 'p1'],
-  r = r.opls[,1]
+loadings.r.neg <- bind_cols(
+  feature = rownames(loadings.neg),
+  p1.loading = loadings.neg[, 'p1'],
+  r = r.opls.neg[,1]
 )
-loadings.r.neg <- loadings.r
-important.features <- bind_cols(
-  feature = names(vips),
-  vip = vips,
-  p1.loading = loadings[,1],
-  r.t1 = r.opls[,1]
+#loadings.r.neg <- loadings.r
+important.features.neg <- bind_cols(
+  feature = names(vips.neg),
+  vip = vips.neg,
+  p1.loading = loadings.r.neg$p1.loading,
+  r.t1 = r.opls.neg[,1]
 ) |>
   filter(
     vip > 1,
     abs(r.t1) > 0.8
   )
-important.features
-s_plot_data <- loadings.r |>
+important.features.neg
+s_plot_data <- loadings.r.neg |>
   mutate(
     direction = if_else(p1.loading > 0, 'up', 'down'),
-    shortlist = feature %in% important.features$feature
+    shortlist = feature %in% important.features.neg$feature
   )
-loadings.r |> head()
-important.features$feature
-loadings.r$feature %in% important.features$feature |> head()
 s_plot_data |> head()
-p1.cutoff <- abs(loadings[1, 1]) / vips[1]
+p1.cutoff <- abs(loadings.neg[1, 1]) / vips.neg[1]
 s_plot_neg <- ggplot(
   s_plot_data, aes(x = p1.loading, y = r)
 ) +
@@ -987,6 +985,7 @@ s_plot_neg <- ggplot(
   scale_y_continuous(expand = expansion(mult = c(0.05, 0.08))) +
   geom_point(alpha = 0.5, size = 0.3, color = 'gray50') +
   geom_vline(xintercept = c(-p1.cutoff, p1.cutoff), linetype = 2, color = 'gray50') +
+  geom_hline(yintercept = c(-0.8, 0.8), linetype = 2, color = 'gray50') +
   geom_vline(xintercept = 0, color = 'gray50') +
   geom_hline(yintercept = 0, color = 'gray50') +
   geom_point(data = ~ filter(., shortlist), aes(color = direction), size = 1) +
@@ -1101,6 +1100,19 @@ classes
 matches.class.annotated <- ms2.matches.results.small |>
   left_join(classes, by = 'target_SMILES', relationship = 'many-to-one')
 
+# Multiple features per target_SMILES (probably isomers)
+# how to label important ones
+matches.class.annotated |>
+  select(
+    feature, 
+    target_NAME, 
+    target_SMILES, 
+    pathway_results, 
+    superclass_results, 
+    class_results
+  ) |> View()
+plot(featureChromatograms(peaks.filled, features = c('FT00109', 'FT00110', 'FT00111', 'FT00125', 'FT00127', 'FT00129')))
+# original
 class.table.neg <- matches.class.annotated |>
   select(
     feature, 
@@ -1117,6 +1129,7 @@ class.table.neg <- matches.class.annotated |>
     r.max = max(r),
     r = median(r),
     features = n(),
+    important = any(feature %in% important.features.neg$feature),
     .by = c(superclass_results, class_results, target_SMILES)
   )
 class.boxplot_neg <- class.table.neg |>
@@ -1127,13 +1140,14 @@ class.boxplot_neg <- class.table.neg |>
     label = reorder(label, compounds)
   ) |>
   ggplot(aes(x = r, y = label)) +
-  geom_vline(xintercept = 0, linetype = 2, color = 'gray50') +
-  geom_boxplot(
-    outlier.shape = NA, width = 0.6, linewidth = 0.3, fill = 'gray90'
-  ) +
-  geom_jitter(height = 0.15, width = 0, size = 0.6, alpha = 0.5) +
-  scale_x_continuous(limits = c(-1, 1)) +
-  labs(x = 'r (down with age < 0 < up with age)', y = NULL)
+    geom_vline(xintercept = 0, linetype = 2, color = 'gray50') +
+    geom_boxplot(
+      outlier.shape = NA, width = 0.6, linewidth = 0.3, fill = 'gray90'
+    ) +
+    geom_jitter(height = 0.15, width = 0, size = 0.6, aes(alpha = important)) +
+    scale_alpha_manual(values = c("FALSE" = 0.2, "TRUE" = 0.9)) +
+    scale_x_continuous(limits = c(-1, 1)) +
+    labs(x = 'r (down with age < 0 < up with age)', y = NULL)
 class.boxplot_neg
 dir.create('figures/tea', recursive = TRUE)
 ggsave('figures/tea/class_boxplot_neg.pdf', class.boxplot_neg, width = 5.167,
@@ -1167,6 +1181,9 @@ opls_figures
 ggsave('figures/tea_opls.pdf', opls_figures, width = 5.167, height = 4,
   units = 'in', device = cairo_pdf)
 
+# TODO
+## Map alpha to feature importance
+## Break interesting superclasses down into classes
 box.data <- bind_rows(
   positive = class.table.pos,
   negative = class.table.neg,
@@ -1176,6 +1193,7 @@ box.data <- bind_rows(
   dplyr::filter(matches >= 3) |>
   mutate(total = n(), .by = superclass_results) |>
   mutate(superclass_results = reorder(superclass_results, total))
+box.data |> head()
 class.boxplots <- ggplot(
   box.data,
   aes(x = r, y = superclass_results, color = mode)
