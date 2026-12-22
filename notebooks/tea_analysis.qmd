@@ -100,7 +100,11 @@ cwp = CentWaveParam(
   mzdiff = 0.001
 )
 
-peaks <- findChromPeaks(pos.data, cwp)
+peaks <- xfun::cache_exec({
+  findChromPeaks(pos.data, cwp)
+  },
+  path = '_rds', id = 'peaks_pos.rds'
+  )
 peaks_beta <- chromPeakSummary(peaks, BetaDistributionParam())
 peaks_pps <- bopp::ppsFromBeta(peaks_beta[,'beta_cor'])
 ```
@@ -160,18 +164,22 @@ plot.examples(peaks.merged)
 ```
 ## Peak grouping
 ```{r}
-peaks.grouped <- groupChromPeaks(
-  peaks.merged,
-  PeakDensityParam(
-    binSize = 0.002,
-    bw = 2,
-    minFraction = 0.5,
-    ppm = 9,
-    sampleGroups = coalesce(as.character(sampleData(peaks.merged)$year), 'QC')
+peaks.grouped <- xfun::cache_exec({
+  groupChromPeaks(
+    peaks.merged,
+    PeakDensityParam(
+      binSize = 0.002,
+      bw = 2,
+      minFraction = 0.5,
+      ppm = 9,
+      sampleGroups = coalesce(as.character(sampleData(peaks.merged)$year), 'QC')
+    )
   )
-)
+}, path = '_rds', id = 'peaks_grouped_pos.rds')
 
-peaks.filled <- fillChromPeaks(peaks.grouped, ChromPeakAreaParam())
+peaks.filled <- xfun::cache_exec({
+  fillChromPeaks(peaks.grouped, ChromPeakAreaParam())
+}, path = '_rds', id = 'peaks_filled_pos.rds')
 featureDefinitions(peaks.filled, mz = caffeine.mzr, rt=c(200,230))
 plot.examples(peaks.filled) # peak 3 not filled.
 ```
@@ -256,9 +264,11 @@ saveRDS(results.filtered, '_rds/results_filtered.rds')
 OPLS
 ```{r}
 results.filtered <- readRDS('_rds/results_filtered.rds')
-opls.model = opls(log2(assay(results.filtered, 'norm_imputed')) |> t(),
+opls.model = xfun::cache_exec({
+  opls(log2(assay(results.filtered, 'norm_imputed')) |> t(),
   colData(results.filtered)$year,
   scaleC = 'pareto', fig.pdfC = 'none', predI = 1, orthoI = NA, permI = 1000)
+}, path = '_rds', id = 'opls_model_pos.rds')
 pdf('plots/opls.pdf')
 plot(opls.model,
   parPaletteVc = year.colors, 
@@ -423,75 +433,27 @@ library(AnnotationHub)
 library(MetaboAnnotation)
 library(MsBackendMgf)
 
-ms2.data = peaks.filled |> filterMsLevel(2L)
-ms2.spectra = spectra(ms2.data)
+ms2.data <- peaks.filled |> filterMsLevel(2L)
+ms2.spectra <- spectra(ms2.data)
 # Scale peaks so fragments add up to 1
 #lengths(ms2.spectra)
-ms2.spectra.s = ms2.spectra[lengths(ms2.spectra) > 1] |> scalePeaks()
+ms2.spectra.s <- ms2.spectra[lengths(ms2.spectra) > 1] |> scalePeaks()
 rm(ms2.spectra)
-ms2.spectra.s = setBackend(ms2.spectra.s, MsBackendMemory())
-ms2.spectra.s = applyProcessing(ms2.spectra.s)
+ms2.spectra.s <- setBackend(ms2.spectra.s, MsBackendMemory())
+ms2.spectra.s <- applyProcessing(ms2.spectra.s)
 
-important.fts = bind_rows(pos.loadings.r, neg.loadings.r)
-important.fts
-featureArea(peaks.filled) |> head()
-targets = featureArea(peaks.filled)[important.fts$feature,]
-
-targets |> head()
-target.fts = apply(targets[,c('rtmin','rtmax','mzmin','mzmax')], MARGIN = 1,
+targets <- featureArea(peaks.filled)[important.features$feature,]
+target.fts <- apply(targets[,c('rtmin','rtmax','mzmin','mzmax')], MARGIN = 1,
   FUN = filterRanges, object = ms2.spectra.s, spectraVariables = c('rtime',
   'precursorMz'))
 target.fts
 # Remove features with 0 collected MS2 spectra
-target.fts = target.fts[lengths(target.fts) > 0]
-target.fts.c = concatenateSpectra(target.fts)
-target.fts.c$feature = rep(names(target.fts), lengths(target.fts))
+target.fts <- target.fts[lengths(target.fts) > 0]
+target.fts.c <- concatenateSpectra(target.fts)
+target.fts.c$feature <- rep(names(target.fts), lengths(target.fts))
 
-# Redo with larger list of important features
-targets = featureArea(peaks.filled)[important.features$feature,]
-targets |> nrow()
-targets |> head()
-target.fts = apply(targets[,c('rtmin','rtmax','mzmin','mzmax')], MARGIN = 1,
-  FUN = filterRanges, object = ms2.spectra.s, spectraVariables = c('rtime',
-  'precursorMz'))
-target.fts
-# Remove features with 0 collected MS2 spectra
-target.fts = target.fts[lengths(target.fts) > 0]
-target.fts.c = concatenateSpectra(target.fts)
-target.fts.c$feature = rep(names(target.fts), lengths(target.fts))
-
-#ah = AnnotationHub()
-#query(ah, 'MassBank') # Latest record is AH119519, 2024.11
-#mb = ah[['AH119519']]
-#ms2.ref = Spectra(mb) |> filterPolarity(1L) # positive spectra
-#
-#ms2.ref = ms2.ref[lengths(ms2.ref) > 1]
-#ms2.ref
-#
-#match.params = CompareSpectraParam(ppm = 10, tolerance = 0.05, 
-#  requirePrecursor = TRUE,
-#  THRESHFUN = function(x) which(x >= 0.7))
-#
-#register(SerialParam())
-#ms2.matches = matchSpectra(ms2.fts.c, ms2.ref, param = match.params)
-#ms2.matches
-## no matches to the 18 features
-#targets
-#export(ms2.fts.c, MsBackendMgf(), file = 'tea_features.mgf')
-#
-## try longer targets to test pipeline
-#long.imp.fts = loadings.r |> filter(abs(r) > 0.8) |> slice_max(abs(p1.loading), n=100)
-#long.ft.areas = featureArea(peaks.filled)[long.imp.fts$feature,]
-#
-#long.ms2.fts = apply(long.ft.areas[,c('rtmin','rtmax','mzmin','mzmax')], MARGIN = 1,
-#  FUN = filterRanges, object = ms2.spectra.s, spectraVariables = c('rtime',
-#  'precursorMz'))
-#long.ms2.fts = long.ms2.fts[lengths(long.ms2.fts) > 0]
-#long.ms2.fts.c = concatenateSpectra(long.ms2.fts)
-#long.ms2.fts.c$feature = rep(names(long.ms2.fts), lengths(long.ms2.fts))
-#
-#long.ms2.matches = matchSpectra(long.ms2.fts.c, ms2.ref, param = match.params)
-#long.ms2.matches
+# MassBank from AnnotationHub gave no matches
+# GNPS includes MassBank anyway
 ```
 since no massbank matches, trying gnps
 ```{r}
@@ -506,8 +468,18 @@ if (!file.exists('_rds/gnps_polarity.rds')){
     )
   dir.create('gnps')
   untar(gnps.tar, exdir = 'gnps')
-  gnps.files = dir('gnps', pattern = '\\.mgf', full.names = TRUE)
-  gnps.files
+  gnps.md5 <- c(
+    ALL_GNPS_NO_PROPOGATED_SPLIT_1.mgf = 'a05710ebe5c5bab8d28ad73cf3bbfdab',
+    ALL_GNPS_NO_PROPOGATED_SPLIT_2.mgf = '271a7a94f3487ee5006a548076f95dd2',
+    ALL_GNPS_NO_PROPOGATED_SPLIT_3.mgf = 'd13d52c68177d4681cd24530b3be4626',
+    ALL_GNPS_NO_PROPOGATED_SPLIT_4.mgf = 'd4975564aed7f9e549caf90ab32db398',
+    ALL_GNPS_NO_PROPOGATED_SPLIT_5.mgf = 'ccb2d669bc883bd3f918c56c53fbf537',
+    ALL_GNPS_NO_PROPOGATED_SPLIT_6.mgf = '3b77abd53de1ac611ef32add83f59453'
+  )
+  gnps.files = file.path('gnps', names(gnps.md5))
+  if (!all(tools::md5sum(gnps.files) == gnps.md5)) {
+    warning('GNPS library differs from the one used from 28 Mar 2026')
+  }
   ms2.ref = Spectra(gnps.files, source = MsBackendMgf())
   print(object.size(ms2.ref), units = "MB") # 1868.8 Mb? MB?
   # Load to RAM
@@ -536,38 +508,34 @@ Doing all of the features. Annotating only important features is faster but
 the computational time for matching everything is trivial and provides some
 ground truths from known compounds like the methylxanthines and catechins.
 ```{r}
-if (!file.exists('_rds/ms2_matches_pos.rds')){
-  ms2.ref <- readRDS('_rds/gnps_polarity.rds')
-  # Need to assign ms2 spectra to features
-  # important.fts = bind_rows(pos.loadings.r, neg.loadings.r)
-  # important.fts
-  all.ms2.fts <- apply(featureArea(peaks.filled)[, c("rtmin", "rtmax", "mzmin", "mzmax")],
-    MARGIN = 1,
-    FUN = filterRanges, object = ms2.spectra.s, spectraVariables = c(
-      "rtime",
-      "precursorMz"
-    )
+ms2.ref <- readRDS('_rds/gnps_polarity.rds')
+# Need to assign ms2 spectra to features
+# important.fts = bind_rows(pos.loadings.r, neg.loadings.r)
+# important.fts
+all.ms2.fts <- apply(featureArea(peaks.filled)[, c("rtmin", "rtmax", "mzmin", "mzmax")],
+  MARGIN = 1,
+  FUN = filterRanges, object = ms2.spectra.s, spectraVariables = c(
+    "rtime",
+    "precursorMz"
   )
-  # remove features without ms2 spectra
-  ms2.fts = all.ms2.fts[lengths(all.ms2.fts) > 0]
-  ms2.fts.c = concatenateSpectra(ms2.fts)
-  ms2.fts.c$feature = rep(names(ms2.fts), lengths(ms2.fts))
+)
+# remove features without ms2 spectra
+ms2.fts = all.ms2.fts[lengths(all.ms2.fts) > 0]
+ms2.fts.c = concatenateSpectra(ms2.fts)
+ms2.fts.c$feature = rep(names(ms2.fts), lengths(ms2.fts))
 
-  match.params = CompareSpectraParam(ppm = 10, tolerance = 0.05, 
-    requirePrecursor = TRUE,
-    THRESHFUN = function(x) which(x >= 0.7))
+match.params = CompareSpectraParam(ppm = 10, tolerance = 0.05, 
+  requirePrecursor = TRUE,
+  THRESHFUN = function(x) which(x >= 0.7))
 
-  # Filter GNPS reference spectra for positive polarity
-  ms2.ref.pos = ms2.ref[ms2.ref$polarity == 1L]
-  rm(ms2.ref)
-  bpstop(bpparam())
-  register(SerialParam())
-  ms2.matches = matchSpectra(ms2.fts.c, ms2.ref.pos, param = match.params)
-
-  ##### save point
-  dir.create('_rds')
-  saveRDS(ms2.matches, '_rds/ms2_matches_pos.rds')
-}
+# Filter GNPS reference spectra for positive polarity
+ms2.ref.pos = ms2.ref[ms2.ref$polarity == 1L]
+rm(ms2.ref)
+bpstop(bpparam())
+register(SerialParam())
+ms2.matches <- xfun::cache_exec({
+  matchSpectra(ms2.fts.c, ms2.ref.pos, param = match.params)
+}, path = '_rds', id = 'ms2_matches_pos.rds')
 
 ms2.matches = readRDS('_rds/ms2_matches_pos.rds')
 #####
@@ -695,7 +663,8 @@ library(httr2)
 #
 distinct(ms2.matches.results.small, target_SMILES)
 length(ms2.matches.results.small$target_SMILES)
-classes <- distinct(ms2.matches.results.small, target_SMILES) |>
+classes <- xfun::cache_exec({
+  distinct(ms2.matches.results.small, target_SMILES) |>
   mutate(
     np = map(
       target_SMILES,
@@ -712,6 +681,7 @@ classes <- distinct(ms2.matches.results.small, target_SMILES) |>
   unnest_wider(np) |>
   mutate(across(ends_with('_results'), ~ map_chr(.x, ~ paste(unlist(.x), collapse = ';'))),
   across(ends_with('_results'), ~ na_if(.x, '')))
+}, path = '_rds', id = 'classe_pos.rds')
 classes
 
 # Pick  up here tomorrow copying negative mode classifier
@@ -787,7 +757,7 @@ ggsave('figures/tea/class_boxplot.pdf', class.boxplot.pos, width = 5.167,
 
 # matches.class.annotated
 ```
-
+Tested up to here (end of positive) with caching
 # Negative mode
  ```{r}
 rm(pos.data)
