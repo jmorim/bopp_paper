@@ -536,7 +536,9 @@ bpstop(bpparam())
 register(SerialParam())
 ms2.matches <- xfun::cache_exec({
   matchSpectra(ms2.fts.c, ms2.ref.pos, param = match.params)
-}, path = '_rds/', id = 'ms2_matches_pos')
+}, path = '_rds/', id = 'ms2_matches_pos',
+  hash = list(match.params, ms2.fts.c$feature, length(ms2.ref.pos)))
+  # Test this 
 #####
 ms2.matches
 matchedData(ms2.matches)
@@ -645,21 +647,7 @@ ms2.matches.results.small |>
 Includes theanine, caffeine, theobromine, gallic acid, and (epi)-(gallo)catechin(gallates),
 CGAs?
 ```{r}
-#known.matches <- ms2.matches.results.small |>
-#  as_tibble() |>
-#  filter(grepl(
-#    'caffeine|theobromine|theanine|gallic|chlorogenic|catechin|gallocatechin|theogallin',
-#    target_NAME,
-#    ignore.case = TRUE
-#  ))
-#known.matches |> colnames()
-#
 library(httr2)
-#request('https://npclassifier.gnps2.org/classify') |>
-#  req_url_query(smiles = "Cn1cnc2c1c(=O)n(C)c(=O)n2C") |>
-#  req_perform() |>
-#  resp_body_json(check_type = FALSE) # labels json return as html for some reason
-#
 distinct(ms2.matches.results.small, target_SMILES)
 length(ms2.matches.results.small$target_SMILES)
 classes <- xfun::cache_exec({
@@ -983,33 +971,34 @@ rm(ms2.spectra)
 ms2.spectra.s = setBackend(ms2.spectra.s, MsBackendMemory())
 ms2.spectra.s = applyProcessing(ms2.spectra.s)
 
-if (!file.exists('_rds/ms2_matches_neg.rds')) {
-  ms2.ref <- readRDS('_rds/gnps_polarity.rds')
-  all.ms2.fts <- apply(featureArea(peaks.filled)[, c('rtmin', 'rtmax', 'mzmin', 'mzmax')],
-    MARGIN = 1,
-    FUN = filterRanges, object = ms2.spectra.s, spectraVariables = c(
-      'rtime',
-      'precursorMz'
-    ))
+ms2.ref <- readRDS('_rds/gnps_polarity.rds')
+all.ms2.fts <- apply(featureArea(peaks.filled)[, c('rtmin', 'rtmax', 'mzmin', 'mzmax')],
+  MARGIN = 1,
+  FUN = filterRanges, object = ms2.spectra.s, spectraVariables = c(
+    'rtime',
+    'precursorMz'
+  ))
 
-  # remove features without ms2 spectra
-  ms2.fts = all.ms2.fts[lengths(all.ms2.fts) > 0]
-  ms2.fts.c = concatenateSpectra(ms2.fts)
-  ms2.fts.c$feature = rep(names(ms2.fts), lengths(ms2.fts))
+# remove features without ms2 spectra
+ms2.fts = all.ms2.fts[lengths(all.ms2.fts) > 0]
+ms2.fts.c = concatenateSpectra(ms2.fts)
+ms2.fts.c$feature = rep(names(ms2.fts), lengths(ms2.fts))
 
-  match.params = CompareSpectraParam(ppm = 10, tolerance = 0.05, 
-    requirePrecursor = TRUE,
-    THRESHFUN = function(x) which(x >= 0.7))
+match.params = CompareSpectraParam(ppm = 10, tolerance = 0.05, 
+  requirePrecursor = TRUE,
+  THRESHFUN = function(x) which(x >= 0.7))
 
-  # Filter GNPS reference spectra for negative polarity
-  ms2.ref$polarity |> unique()
-  ms2.ref.neg = ms2.ref[ms2.ref$polarity == 0L]
-  rm(ms2.ref)
-  bpstop(bpparam())
-  register(SerialParam())
-  ms2.matches = matchSpectra(ms2.fts.c, ms2.ref.neg, param = match.params)
-  saveRDS(ms2.matches, '_rds/ms2_matches_neg.rds')
-}
+# Filter GNPS reference spectra for negative polarity
+ms2.ref$polarity |> unique()
+ms2.ref.neg = ms2.ref[ms2.ref$polarity == 0L]
+rm(ms2.ref)
+bpstop(bpparam())
+register(SerialParam())
+ms2.matches = xfun::cache_exec({
+  matchSpectra(ms2.fts.c, ms2.ref.neg, param = match.params)
+}, path = '_rds/', id = 'ms2_matches_neg',
+  hash = list(match.params, ms2.fts.c$feature, length(ms2.ref.neg)))
+saveRDS(ms2.matches, '_rds/ms2_matches_neg.rds')
 
 ms2.matches <- readRDS('_rds/ms2_matches_neg.rds')
 ms2.matches
