@@ -22,3 +22,7 @@ while(length(dir(save.dir)) < nrow(study.info)){
   )
 }
 ```
+Data conversion
+```{r}
+
+```
