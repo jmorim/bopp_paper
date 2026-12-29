@@ -91,7 +91,7 @@ year.colors['NA'] = '#7f7f7f'
 pos_campaign <-loadCampaign(
   'campaigns/seeds_for_paper/pp_campaign_results_POS_seed17_20261107_1559.json')
 best_params <- pos_campaign$measurements |> dplyr::slice_max(PPS, n = 1)
-cwp = CentWaveParam(
+cwp <- CentWaveParam(
   ppm = best_params$ppm.find,
   peakwidth = c(best_params$min_peakwidth, best_params$max_peakwidth),
   noise = 10^best_params$log_noise,
@@ -103,7 +103,7 @@ cwp = CentWaveParam(
 peaks <- xfun::cache_exec({
   findChromPeaks(pos.data, cwp)
   },
-  path = '_rds', id = 'peaks_pos.rds'
+  path = '_rds/', id = 'peaks_pos'
   )
 peaks_beta <- chromPeakSummary(peaks, BetaDistributionParam())
 peaks_pps <- bopp::ppsFromBeta(peaks_beta[,'beta_cor'])
@@ -175,11 +175,11 @@ peaks.grouped <- xfun::cache_exec({
       sampleGroups = coalesce(as.character(sampleData(peaks.merged)$year), 'QC')
     )
   )
-}, path = '_rds', id = 'peaks_grouped_pos.rds')
+}, path = '_rds/', id = 'peaks_grouped_pos')
 
 peaks.filled <- xfun::cache_exec({
   fillChromPeaks(peaks.grouped, ChromPeakAreaParam())
-}, path = '_rds', id = 'peaks_filled_pos.rds')
+}, path = '_rds/', id = 'peaks_filled_pos')
 featureDefinitions(peaks.filled, mz = caffeine.mzr, rt=c(200,230))
 plot.examples(peaks.filled) # peak 3 not filled.
 ```
@@ -258,21 +258,21 @@ r1 |> head()
 r1[r1[,1] > 0.95,] |> sort()
 getScoreMN(pca)[,1]
 
-saveRDS(results.filtered, '_rds/results_filtered.rds')
+saveRDS(results.filtered, '_rds/results_filtered_pos.rds')
 #plot(getLoadingMN(pca)[,1], r1, xlab = 'p1 loading', ylab = 'correlation with t1')
 ```
 OPLS
 ```{r}
-results.filtered <- readRDS('_rds/results_filtered.rds')
+results.filtered.pos <- readRDS('_rds/results_filtered_pos.rds')
 opls.model = xfun::cache_exec({
-  opls(log2(assay(results.filtered, 'norm_imputed')) |> t(),
+  opls(log2(assay(results.filtered.pos, 'norm_imputed')) |> t(),
   colData(results.filtered)$year,
   scaleC = 'pareto', fig.pdfC = 'none', predI = 1, orthoI = NA, permI = 1000)
-}, path = '_rds', id = 'opls_model_pos.rds')
+}, path = '_rds/', id = 'opls_model_pos')
 pdf('plots/opls.pdf')
 plot(opls.model,
   parPaletteVc = year.colors, 
-  parAsColFcVn = sprintf("%02d", colData(results.filtered)$year))
+  parAsColFcVn = sprintf("%02d", colData(results.filtered.pos)$year))
 dev.off()
 saveRDS(opls.model, '_rds/opls_model_pos.rds')
 opls.model <- readRDS('_rds/opls_model_pos.rds')
@@ -292,7 +292,7 @@ vips |> head()
 loadings |> head()
 sort(vips,decreasing=TRUE)[1:10]
 
-r.opls = cor(log2(assay(results.filtered, 'norm_imputed')) |> t(), scores[,1])
+r.opls = cor(log2(assay(results.filtered.pos, 'norm_imputed')) |> t(), scores[,1])
 r.opls |> head()
 
 r.opls.filtered = r.opls[r.opls[,1]>0.9]
@@ -327,7 +327,7 @@ important.features = bind_cols(
     abs(r.t1) > 0.8,
 #    q <= 0.05
   )
-important.features |> nrow()
+important.features |> nrow() # 1120
 important.features |> head()
 
 # Grab 9 from each end
@@ -390,14 +390,14 @@ ggsave(filename = 'plots/opls_s_plot.pdf', width = 4, height = 3, units = 'in',
 ```
 ggplot for opls
 ```{r}
-opls.model <- readRDS("_rds/opls_model_pos.rds")
-opls.model
-vips = getVipVn(opls.model)
-scores = getScoreMN(opls.model)
-loadings = getLoadingMN(opls.model)
-scores |> head()
-vips |> head()
-scores |> head()
+#opls.model <- readRDS("_rds/opls_model_pos.rds")
+#opls.model
+#vips = getVipVn(opls.model)
+#scores = getScoreMN(opls.model)
+#loadings = getLoadingMN(opls.model)
+#scores |> head()
+#vips |> head()
+#scores |> head()
 scores.o <- getScoreMN(opls.model, orthoL = TRUE)
 opls_data <- bind_cols(
   as.data.frame(scores), as.data.frame(scores.o),
@@ -468,41 +468,42 @@ if (!file.exists('_rds/gnps_polarity.rds')){
     )
   dir.create('gnps')
   untar(gnps.tar, exdir = 'gnps')
-  gnps.md5 <- c(
-    ALL_GNPS_NO_PROPOGATED_SPLIT_1.mgf = 'a05710ebe5c5bab8d28ad73cf3bbfdab',
-    ALL_GNPS_NO_PROPOGATED_SPLIT_2.mgf = '271a7a94f3487ee5006a548076f95dd2',
-    ALL_GNPS_NO_PROPOGATED_SPLIT_3.mgf = 'd13d52c68177d4681cd24530b3be4626',
-    ALL_GNPS_NO_PROPOGATED_SPLIT_4.mgf = 'd4975564aed7f9e549caf90ab32db398',
-    ALL_GNPS_NO_PROPOGATED_SPLIT_5.mgf = 'ccb2d669bc883bd3f918c56c53fbf537',
-    ALL_GNPS_NO_PROPOGATED_SPLIT_6.mgf = '3b77abd53de1ac611ef32add83f59453'
-  )
-  gnps.files = file.path('gnps', names(gnps.md5))
-  if (!all(tools::md5sum(gnps.files) == gnps.md5)) {
-    warning('GNPS library differs from the one used from 28 Mar 2026')
-  }
-  ms2.ref = Spectra(gnps.files, source = MsBackendMgf())
-  print(object.size(ms2.ref), units = "MB") # 1868.8 Mb? MB?
-  # Load to RAM
-  ms2.ref = setBackend(ms2.ref, MsBackendMemory())
-  print(object.size(ms2.ref), units = "MB") # 2342.5 MB
-
-  # Filter for positive polarity
-  # GNPS stores polarity as IONMODE
-  ms2.ref$IONMODE |> unique()
-  # Normalize polarity spec
-  ion.mode = tolower(trimws(ms2.ref$IONMODE)) # some entries have trailing whitespace
-  ms2.ref$polarity = case_when(
-    startsWith(ion.mode, 'pos') ~ 1L,
-    startsWith(ion.mode, 'neg') ~ 0L,
-    .default = NA_integer_
-  )
-  #ms2.ref$polarity = ms2.ref[grepl('^pos', trimws(ms2.ref$IONMODE), ignore.case = TRUE)]
-  ms2.ref$polarity |> unique()
-
-  table(ms2.ref$polarity, useNA = 'ifany')
-  dir.create('_rds')
-  saveRDS(ms2.ref, '_rds/gnps_polarity.rds')
 }
+
+gnps.md5 <- c(
+  ALL_GNPS_NO_PROPOGATED_SPLIT_1.mgf = 'a05710ebe5c5bab8d28ad73cf3bbfdab',
+  ALL_GNPS_NO_PROPOGATED_SPLIT_2.mgf = '271a7a94f3487ee5006a548076f95dd2',
+  ALL_GNPS_NO_PROPOGATED_SPLIT_3.mgf = 'd13d52c68177d4681cd24530b3be4626',
+  ALL_GNPS_NO_PROPOGATED_SPLIT_4.mgf = 'd4975564aed7f9e549caf90ab32db398',
+  ALL_GNPS_NO_PROPOGATED_SPLIT_5.mgf = 'ccb2d669bc883bd3f918c56c53fbf537',
+  ALL_GNPS_NO_PROPOGATED_SPLIT_6.mgf = '3b77abd53de1ac611ef32add83f59453'
+)
+gnps.files = file.path('gnps', names(gnps.md5))
+if (!all(tools::md5sum(gnps.files) == gnps.md5)) {
+  warning('GNPS library differs from the one used from 28 Mar 2026')
+}
+ms2.ref = Spectra(gnps.files, source = MsBackendMgf())
+print(object.size(ms2.ref), units = "MB") # 1868.8 Mb? MB?
+# Load to RAM
+ms2.ref = setBackend(ms2.ref, MsBackendMemory())
+print(object.size(ms2.ref), units = "MB") # 2342.5 MB
+
+# Filter for positive polarity
+# GNPS stores polarity as IONMODE
+ms2.ref$IONMODE |> unique()
+# Normalize polarity spec
+ion.mode = tolower(trimws(ms2.ref$IONMODE)) # some entries have trailing whitespace
+ms2.ref$polarity = case_when(
+  startsWith(ion.mode, 'pos') ~ 1L,
+  startsWith(ion.mode, 'neg') ~ 0L,
+  .default = NA_integer_
+)
+#ms2.ref$polarity = ms2.ref[grepl('^pos', trimws(ms2.ref$IONMODE), ignore.case = TRUE)]
+ms2.ref$polarity |> unique()
+
+table(ms2.ref$polarity, useNA = 'ifany')
+dir.create('_rds')
+saveRDS(ms2.ref, '_rds/gnps_polarity.rds')
 ```
 Doing all of the features. Annotating only important features is faster but
 the computational time for matching everything is trivial and provides some
@@ -535,9 +536,7 @@ bpstop(bpparam())
 register(SerialParam())
 ms2.matches <- xfun::cache_exec({
   matchSpectra(ms2.fts.c, ms2.ref.pos, param = match.params)
-}, path = '_rds', id = 'ms2_matches_pos.rds')
-
-ms2.matches = readRDS('_rds/ms2_matches_pos.rds')
+}, path = '_rds/', id = 'ms2_matches_pos')
 #####
 ms2.matches
 matchedData(ms2.matches)
@@ -570,7 +569,7 @@ ms2.matches.results.small
 ```
 ## Untargeted matching from important compounds
 ```{r}
-target.fts.c$feature |> unique() |> length() # List shorter because fts with 0 MS2 spectra 
+target.fts.c$feature |> unique() |> length() # List shorter because fts with 0 MS2 spectra, 775
 # removed
 #ms2.matches.results.small |> filter(feature %in% target.fts.c$feature)
 #ms2.matches.results.small |> colnames()
@@ -681,7 +680,7 @@ classes <- xfun::cache_exec({
   unnest_wider(np) |>
   mutate(across(ends_with('_results'), ~ map_chr(.x, ~ paste(unlist(.x), collapse = ';'))),
   across(ends_with('_results'), ~ na_if(.x, '')))
-}, path = '_rds', id = 'classe_pos.rds')
+}, path = '_rds/', id = 'classes_pos.rds')
 classes
 
 # Pick  up here tomorrow copying negative mode classifier
