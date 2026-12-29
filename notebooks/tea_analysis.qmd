@@ -758,6 +758,9 @@ ggsave('figures/tea/class_boxplot.pdf', class.boxplot.pos, width = 5.167,
 # matches.class.annotated
 ```
 Tested up to here (end of positive) with caching
+```{r}
+save.image('_rds/20261229.RData')
+```
 # Negative mode
  ```{r}
 rm(pos.data)
