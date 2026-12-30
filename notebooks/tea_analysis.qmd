@@ -88,7 +88,7 @@ year.colors['NA'] = '#7f7f7f'
 ```{r}
 # Get from campaign json later
 # Positive mode parameters from campaign
-pos_campaign <-loadCampaign(
+pos_campaign <- loadCampaign(
   'campaigns/seeds_for_paper/pp_campaign_results_POS_seed17_20261107_1559.json')
 best_params <- pos_campaign$measurements |> dplyr::slice_max(PPS, n = 1)
 cwp <- CentWaveParam(
@@ -521,16 +521,16 @@ all.ms2.fts <- apply(featureArea(peaks.filled)[, c("rtmin", "rtmax", "mzmin", "m
   )
 )
 # remove features without ms2 spectra
-ms2.fts = all.ms2.fts[lengths(all.ms2.fts) > 0]
-ms2.fts.c = concatenateSpectra(ms2.fts)
-ms2.fts.c$feature = rep(names(ms2.fts), lengths(ms2.fts))
+ms2.fts <- all.ms2.fts[lengths(all.ms2.fts) > 0]
+ms2.fts.c <- concatenateSpectra(ms2.fts)
+ms2.fts.c$feature <- rep(names(ms2.fts), lengths(ms2.fts))
 
-match.params = CompareSpectraParam(ppm = 10, tolerance = 0.05, 
+match.params <- CompareSpectraParam(ppm = 10, tolerance = 0.05, 
   requirePrecursor = TRUE,
   THRESHFUN = function(x) which(x >= 0.7))
 
 # Filter GNPS reference spectra for positive polarity
-ms2.ref.pos = ms2.ref[ms2.ref$polarity == 1L]
+ms2.ref.pos <- ms2.ref[ms2.ref$polarity == 1L]
 rm(ms2.ref)
 bpstop(bpparam())
 register(SerialParam())
@@ -554,11 +554,11 @@ ms2.matches.pc.filtered <- filterMatches(
 ms2.matches.pc.filtered
 rm(matches.tmp)
 # filtered query objects down to matched
-ms2.matches.filtered = ms2.matches.pc.filtered[whichQuery(ms2.matches.pc.filtered)]
+ms2.matches.filtered <- ms2.matches.pc.filtered[whichQuery(ms2.matches.pc.filtered)]
 ms2.matches.filtered
 rm(ms2.matches.pc.filtered)
 
-ms2.matches.results = matchedData(ms2.matches.filtered)
+ms2.matches.results <- matchedData(ms2.matches.filtered)
 
 # Use best match and remove extra matches and filter precursor by ppm
 ms2.matches.results.small <- ms2.matches.results |>
