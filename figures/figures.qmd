@@ -27,15 +27,6 @@ library(patchwork)
 library(tidyr)
 library(httpgd)
 hgd()
-#baybe = import('baybe')
-#torch = import('torch')
-#baybe.parameters = import('baybe.parameters')
-#baybe.constraints = import('baybe.constraints')
-#baybe.searchspace = import('baybe.searchspace')
-#baybe.targets = import('baybe.targets')
-#baybe.objectives = import('baybe.objectives')
-#baybe.recommenders = import('baybe.recommenders')
-#Campaign = import('baybe.campaign')
 
 library(goodPPpackage)
 
@@ -49,13 +40,6 @@ getMzr = function(compound.name, ppm = 10, adduct = '[M+H]+') {
   MetaboCoreUtils::mass2mz(adduct = adduct) |> purrr::pluck(1) |>
   LCMStools::calcPPM(ppm)
 }
-webchem::get_cid('caffeine') |> dplyr::pull(cid) |>
-  webchem::pc_prop('MonoisotopicMass') |>
-  dplyr::pull(MonoisotopicMass) |>
-  as.numeric() |>
-  MetaboCoreUtils::mass2mz(adduct = '[M+H]+') |>
-  purrr::pluck(1) |>
-  LCMStools::calcPPM(10)
 # Globals
 beta_cor.threshold = 0.85
 
@@ -375,6 +359,16 @@ ggsave("figures/convergence/plot.pdf",
   plot = fig.convergence.total, width = 5.167, height = 6.889,
   units = "in", device = cairo_pdf
 )
+
+# PPS results summary
+campaign.opts |>
+  summarize(
+    mean.PPS = mean(PPS),
+    sd.PPS = sd(PPS),
+    cv.pc = 100 * sd(PPS) / mean(PPS),
+    range.pc = 100 * (max(PPS) - min(PPS)) / max(PPS),
+    .by = mode
+  )
 ```
 
 Figure 3: BO convergence by start size with real campaigns on data
