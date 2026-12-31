@@ -9,7 +9,12 @@ _claude_*/
 
 writing
 _mzML
+_rds/
+troubleshooting/
+figures/
+cache/
 
 *.pdf
 *.png
-*.svg*.rds
+*.svg
+*.rds
