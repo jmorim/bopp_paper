@@ -1209,6 +1209,9 @@ tea_figures
 tea_figures <- opls_figures + class.boxplots
 tea_figures
 ```
+```{r}
+sessionInfo()
+```
 Supplementary: Exploring known compounds
 ```{r}
 # 307 for gallocatechin/epigallocatechin

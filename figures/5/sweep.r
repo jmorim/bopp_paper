@@ -3,7 +3,7 @@
 # at held lower or upper bounds to show that peakwidth doesn't behave
 # continuously
 ###
-source('R/functions_xcms.r')
+library(bopp)
 library(readr)
 library(dplyr)
 library(purrr)
