@@ -875,15 +875,15 @@ dev.off()
 saveRDS(results.filtered, '_rds/results_filtered_neg.rds')
 results.filtered.neg <- readRDS('_rds/results_filtered_neg.rds')
 # OPLS model
-opls.model <- opls(log2(assay(results.filtered.neg, 'norm_imputed')) |> t(),
+opls.model.neg <- opls(log2(assay(results.filtered.neg, 'norm_imputed')) |> t(),
   colData(results.filtered.neg)$year,
   scaleC = 'pareto', fig.pdfC = 'none', predI = 1, orthoI = NA, permI = 1000)
 pdf('plots/opls_neg.pdf')
-plot(opls.model,
+plot(opls.model.neg,
   parPaletteVc = year.colors,
-  parAsColFcVn = sprintf('%02d', colData(results.filtered)$year))
+  parAsColFcVn = sprintf('%02d', colData(results.filtered.neg)$year))
 dev.off()
-saveRDS(opls.model, '_rds/opls_model_neg.rds')
+saveRDS(opls.model.neg, '_rds/opls_model_neg.rds')
 
 opls.model.neg <- readRDS('_rds/opls_model_neg.rds')
 getSummaryDF(opls.model.neg)
